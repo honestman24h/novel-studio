@@ -5,13 +5,10 @@
 # ///
 """novel_context.py — 长篇中文小说上下文按需打包助手（仅标准库，Python >= 3.8）
 
-定位：可选的省力工具，小书或前期无需使用；当长篇档案变胖、不想让 Agent
-反复翻阅几十个文件撑爆上下文时，一行命令把「下一章真正需要的上下文」精准打包出来。
-
 用法：
-    python novel_context.py <书目录> [--chapter N] [--chars 人物1,人物2]
-                                    [--keywords 词1,词2] [--budget 15000]
-                                    [--recent-budget 9000] [--json]
+    python3 novel_context.py <书目录> [--chapter N] [--chars 人物1,人物2]
+                                      [--keywords 词1,词2] [--budget 15000]
+                                      [--recent-budget 9000] [--json]
     uv run --no-project novel_context.py <书目录> [参数同上]
 """
 import argparse
@@ -46,7 +43,6 @@ def trim_tail(text: str, max_chars: int) -> str:
     """保留文本后半段（适合大章制时衔接上一章尾声）。"""
     if nc.count_chars(text) <= max_chars:
         return text
-    # 按段落从后往前累加，尽量不截断段落
     paras = [p.strip() for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
     kept, acc = [], 0
     for p in reversed(paras):
@@ -86,26 +82,16 @@ def format_table(header, rows) -> str:
     return "\n".join(lines)
 
 
-def read_first(book: Path, *rels):
-    for rel in rels:
-        p = book / rel
-        if p.is_file():
-            return rel, nc.read_text(p) or ""
-    return None, ""
-
-
 def extract_outline_slice(outline_text: str, target_ch: int):
     """返回 (展示文本, 目标章文本摘要, 自动识别的出场人物列表)。"""
     if not outline_text:
         return "", "", []
     clean = nc.strip_comments(outline_text).strip()
     tables = nc.parse_tables(clean)
-    ch_table = next((t for t in tables if any("章" == h or "章" in h for h in t["header"])
+    ch_table = next((t for t in tables if any("章" in h for h in t["header"])
                      and any("事件" in h or "目标" in h for h in t["header"])), None)
 
-    target_row_text = ""
-    auto_chars = []
-    near_rows = []
+    target_row_text, auto_chars, near_rows = "", [], []
     if ch_table:
         header = ch_table["header"]
         i_ch = next((i for i, h in enumerate(header) if "章" in h), 0)
@@ -123,27 +109,22 @@ def extract_outline_slice(outline_text: str, target_ch: int):
                     if 0 <= idx < len(row):
                         auto_chars.extend(split_csv(nc.clean_md_inline(row[idx])))
 
-    # 大纲本身很轻（<= 2500 字），直接完整保留，避免过度切碎
     if nc.count_chars(clean) <= 2500:
-        # 若大纲内嵌超大词典，仍剔除内嵌词典表（词典由后续模块按需切片）
         sections = parse_h2_sections(clean)
         non_glossary = [blk for title, blk in sections if "词典" not in title]
         if non_glossary and any("词典" in t for t, _ in sections):
             return "\n\n".join(non_glossary), target_row_text, list(dict.fromkeys(auto_chars))
         return clean, target_row_text, list(dict.fromkeys(auto_chars))
 
-    # 长大纲：保留主线 + 卷规划/卷梗概 + 目标章前后 2 章章纲
-    parts = []
-    for title, blk in parse_h2_sections(clean):
-        if any(k in title for k in ("主线", "卷", "梗概", "简纲")):
-            parts.append(blk)
+    parts = [blk for title, blk in parse_h2_sections(clean)
+             if any(k in title for k in ("主线", "卷", "梗概", "简纲"))]
     if ch_table and near_rows:
         parts.append("## 相关章纲（目标章前后）\n\n" + format_table(ch_table["header"], near_rows))
     return "\n\n".join(parts), target_row_text, list(dict.fromkeys(auto_chars))
 
 
 def extract_characters_slice(char_text: str, wanted_names, recent_body: str):
-    """短人物表完整返回；长人物表仅提取出场/相关人物卡，跳过文末归档区。"""
+    """短人物表完整返回；长人物表仅提取出场/相关人物卡。"""
     if not char_text:
         return "", {"total": 0, "included": 0}
     clean = nc.strip_comments(char_text).strip()
@@ -155,44 +136,31 @@ def extract_characters_slice(char_text: str, wanted_names, recent_body: str):
         active_text = "\n\n".join(blk for _, blk in sections) if sections else clean
         return active_text, {"total": len(sections), "included": len(sections)}
 
-    # 提取每张卡的角色姓名
-    cards = []
-    for title, blk in sections:
-        name = re.split(r"[·•|/（(\s]", title)[0].strip()
-        cards.append((name, title, blk))
-
+    cards = [(re.split(r"[·•|/（(\s]", title)[0].strip(), title, blk) for title, blk in sections]
     wanted_set = set(wanted_names)
-    selected = []
-    for name, title, blk in cards:
-        hit = any((w in title or (name and name in w)) for w in wanted_set)
-        if hit:
-            selected.append((name, blk))
-
-    # 若未显式指定且章纲也没写出场人物，从最近一章正文中按出现次数自动捞出活跃角色
+    selected = [
+        (name, blk) for name, title, blk in cards
+        if any((w in title or (name and name in w)) for w in wanted_set)
+    ]
     if not selected and recent_body:
-        scored = []
-        for name, _, blk in cards:
-            if len(name) >= 2:
-                cnt = recent_body.count(name)
-                if cnt >= 2:
-                    scored.append((cnt, name, blk))
+        scored = [
+            (recent_body.count(name), name, blk)
+            for name, _, blk in cards
+            if len(name) >= 2 and recent_body.count(name) >= 2
+        ]
         scored.sort(key=lambda x: -x[0])
         selected = [(name, blk) for _, name, blk in scored[:5]]
-
-    # 保底：至少带上第一张主角卡
     if not selected and cards:
         selected = [(cards[0][0], cards[0][2])]
 
-    text = "\n\n".join(blk for _, blk in selected)
-    return text, {"total": len(cards), "included": len(selected)}
+    return "\n\n".join(blk for _, blk in selected), {"total": len(cards), "included": len(selected)}
 
 
 def extract_foreshadowing_slice(book: Path, target_ch: int):
-    """仅保留活跃（未回收/未弃用）伏笔，按逾期/临近/主线优先排序。"""
-    _, fb_text = read_first(book, "tracking/foreshadowing.md", "追踪/伏笔.md", "outline.md", "大纲.md")
+    """仅保留活跃伏笔，按逾期/临近/主线优先排序。"""
+    _, fb_text = nc.read_first(book, *nc.ARCHIVE_PATHS["foreshadowing"], *nc.ARCHIVE_PATHS["outline"])
     if not fb_text:
         return "", {"total": 0, "active": 0}
-    # 若用户仍在文末放了「## 已归档」，自动忽略其后内容
     active_part = re.split(r"^##\s*已归档", nc.strip_comments(fb_text), maxsplit=1, flags=re.M)[0]
     fb_table = next((t for t in nc.parse_tables(active_part)
                      if "编号" in t["header"] and any("伏笔" in h for h in t["header"])), None)
@@ -205,8 +173,7 @@ def extract_foreshadowing_slice(book: Path, target_ch: int):
     i_imp = next((i for i, h in enumerate(header) if "重要度" in h), -1)
     i_status = next((i for i, h in enumerate(header) if "状态" in h), -1)
 
-    active_rows = []
-    total_rows = 0
+    active_rows, total_rows = [], 0
     for row in fb_table["rows"]:
         name = nc.clean_md_inline(row[i_name]) if 0 <= i_name < len(row) else ""
         if not name:
@@ -217,7 +184,6 @@ def extract_foreshadowing_slice(book: Path, target_ch: int):
             continue
         plan = nc.parse_target_chapter(row[i_plan]) if 0 <= i_plan < len(row) else None
         imp = nc.clean_md_inline(row[i_imp]) if 0 <= i_imp < len(row) else ""
-        # 优先级：逾期(0) > 10章内临近(1) > 主线(2) > 其他(3)
         if plan is not None and target_ch > plan:
             pri = (0, plan)
         elif plan is not None and plan - target_ch <= 10:
@@ -235,14 +201,7 @@ def extract_foreshadowing_slice(book: Path, target_ch: int):
 
 def extract_glossary_slice(book: Path, target_ch: int, context_probe: str, keywords):
     """词典条目 <= 20 全带；更多时只取命中上下文/关键词或临近揭示的条目。"""
-    tables = []
-    for rel in ("glossary.md", "词典.md", "设定词典.md", "outline.md", "大纲.md"):
-        t_text = nc.read_text(book / rel)
-        if not t_text:
-            continue
-        for tbl in nc.parse_tables(t_text):
-            if any(("名词" in h or "事实" in h) for h in tbl["header"]) and any("揭示" in h for h in tbl["header"]):
-                tables.append(tbl)
+    tables = nc.collect_glossary_tables(book)
     if not tables:
         return "", {"total": 0, "included": 0}
 
@@ -291,8 +250,7 @@ def extract_timeline_slice(tl_text: str):
         if "时间线" in title:
             countdowns = [l for l in body_lines if "倒计时" in l]
             normals = [l for l in body_lines if "倒计时" not in l]
-            kept = normals[-15:] + countdowns
-            parts.append("\n".join([head] + kept))
+            parts.append("\n".join([head] + normals[-15:] + countdowns))
         elif "世界状态" in title:
             parts.append("\n".join([head] + body_lines[-5:]))
         else:
@@ -302,56 +260,44 @@ def extract_timeline_slice(tl_text: str):
 
 def load_all_summaries(book: Path):
     """返回 ({章号: (标题行, 摘要文本)}, 卷级梗概列表)。"""
-    ch_map = {}
-    vol_overviews = []
+    ch_map, vol_overviews = {}, []
     for sf in nc.collect_summary_files(book):
         text = nc.strip_comments(nc.read_text(sf) or "")
-        # 提取可选的「## 本卷梗概 / ## 卷级摘要」
         for title, blk in parse_h2_sections(text):
             if re.search(r"卷.*(梗概|摘要|总结)|本卷", title) and not re.match(r"第\s*\d+\s*章", title):
                 vol_overviews.append(blk)
         for m in re.finditer(r"^(##\s*第\s*(\d+)\s*章[^\n]*)\n([\s\S]*?)(?=^##\s|\Z)", text, re.M):
-            ch_n = int(m.group(2))
-            ch_map[ch_n] = (m.group(1).strip(), m.group(3).strip())
+            ch_map[int(m.group(2))] = (m.group(1).strip(), m.group(3).strip())
     return ch_map, vol_overviews
 
 
 def pack_recent_chapters(chapters, ch_summaries, recent_budget: int):
-    """在 recent_budget 字数内尽量装入最近 2–3 章全文；大章制超出时自动降级为摘要或后段衔接。"""
+    """在预算内尽量装入最近 2–3 章全文；超出时自动降级为摘要或后段衔接。"""
     if not chapters:
         return [], set()
-    recent = chapters[-3:]
-    blocks = []
-    used_nums = set()
-    acc = 0
-
-    # 从最新章往前装配，保证最靠近断点的一章优先级最高
-    picked = []
-    for idx, c in enumerate(reversed(recent)):
+    picked, used_nums, acc = [], set(), 0
+    for idx, c in enumerate(reversed(chapters[-3:])):
         raw = nc.strip_comments(nc.read_text(c["path"]) or "").strip()
         n = nc.count_chars(raw, exclude_headings=True)
         if idx == 0:
-            # 最新一章：若本身远超预算，截取后半段衔接
             if n > int(recent_budget * 1.3):
                 raw = trim_tail(raw, recent_budget)
                 n = nc.count_chars(raw, exclude_headings=True)
             picked.append((c["num"], f"### {c['rel']}（最近正文字数：{n}）\n\n{raw}"))
             used_nums.add(c["num"])
             acc += n
-        else:
-            if acc + n <= recent_budget:
-                picked.append((c["num"], f"### {c['rel']}（正文字数：{n}）\n\n{raw}"))
-                used_nums.add(c["num"])
-                acc += n
-            elif c["num"] in ch_summaries:
-                hdr, s_body = ch_summaries[c["num"]]
-                picked.append((c["num"], f"### {hdr.lstrip('# ')}（大章预算降级为摘要）\n\n{s_body}"))
-                used_nums.add(c["num"])
-                acc += nc.count_chars(s_body)
+        elif acc + n <= recent_budget:
+            picked.append((c["num"], f"### {c['rel']}（正文字数：{n}）\n\n{raw}"))
+            used_nums.add(c["num"])
+            acc += n
+        elif c["num"] in ch_summaries:
+            hdr, s_body = ch_summaries[c["num"]]
+            picked.append((c["num"], f"### {hdr.lstrip('# ')}（大章预算降级为摘要）\n\n{s_body}"))
+            used_nums.add(c["num"])
+            acc += nc.count_chars(s_body)
 
     picked.sort(key=lambda x: x[0])
-    blocks = [b for _, b in picked]
-    return blocks, used_nums
+    return [b for _, b in picked], used_nums
 
 
 def retrieve_related_summaries(ch_summaries, exclude_nums, keywords, max_chars: int):
@@ -403,11 +349,11 @@ def main():
     latest_num = max((c["num"] for c in chapters), default=0)
     target_ch = args.chapter if args.chapter is not None else (latest_num + 1)
 
-    settings_rel, settings_text = read_first(book, "settings.md", "设定.md", "archive.md", "档案.md")
-    prog_rel, prog_text = read_first(book, "tracking/progress.md", "追踪/进度.md")
-    outline_rel, outline_text = read_first(book, "outline.md", "大纲.md")
-    char_rel, char_text = read_first(book, "characters.md", "人物.md")
-    tl_rel, tl_text = read_first(book, "tracking/timeline.md", "追踪/时间线.md")
+    settings_rel, settings_text = nc.read_first(book, *nc.ARCHIVE_PATHS["settings_any"])
+    prog_rel, prog_text = nc.read_first(book, *nc.ARCHIVE_PATHS["progress"])
+    outline_rel, outline_text = nc.read_first(book, *nc.ARCHIVE_PATHS["outline"])
+    char_rel, char_text = nc.read_first(book, *nc.ARCHIVE_PATHS["characters"])
+    tl_rel, tl_text = nc.read_first(book, *nc.ARCHIVE_PATHS["timeline"])
 
     ch_summaries, vol_overviews = load_all_summaries(book)
     recent_body = nc.strip_comments(nc.read_text(chapters[-1]["path"]) or "") if chapters else ""
@@ -417,8 +363,7 @@ def main():
     char_slice, char_meta = extract_characters_slice(char_text, wanted_chars, recent_body)
     fb_slice, fb_meta = extract_foreshadowing_slice(book, target_ch)
 
-    extra_kws = split_csv(args.keywords)
-    all_keywords = list(dict.fromkeys(wanted_chars + extra_kws))
+    all_keywords = list(dict.fromkeys(wanted_chars + split_csv(args.keywords)))
     context_probe = "\n".join([target_row_text, recent_body[:4000], prog_text])
     glossary_slice, glossary_meta = extract_glossary_slice(book, target_ch, context_probe, all_keywords)
     tl_slice = extract_timeline_slice(tl_text)
@@ -445,8 +390,7 @@ def main():
         sections.append(("最近章节衔接", "chapters", "\n\n".join(recent_blocks)))
 
     used_chars = sum(nc.count_chars(body) for _, _, body in sections)
-    remain = max(0, args.budget - used_chars)
-    related_sums = retrieve_related_summaries(ch_summaries, recent_nums, all_keywords, remain)
+    related_sums = retrieve_related_summaries(ch_summaries, recent_nums, all_keywords, max(0, args.budget - used_chars))
     if related_sums:
         sections.append(("命中的相关早期摘要", "summaries", "\n\n".join(related_sums)))
         used_chars += sum(nc.count_chars(b) for b in related_sums)

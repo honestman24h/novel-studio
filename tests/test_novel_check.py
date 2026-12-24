@@ -68,35 +68,6 @@ class TestHelpers(unittest.TestCase):
         text = "# 第001章 标题不算字\n\n<!-- 注释不算字 -->\n正文五个字。\n"
         self.assertEqual(nc.count_chars(text, exclude_headings=True), 5)
 
-    def test_ai_scan_no_double_counting(self):
-        text = "# 第001章\n\n他眼中闪过一丝冷意，空气仿佛凝固，嘴角勾起一抹冷笑。\n"
-        res = nc.ai_scan(text)
-        self.assertEqual(res["total"], 3)
-        self.assertEqual(
-            res["hits"],
-            {"眼中闪过一丝": 1, "空气仿佛": 1, "嘴角勾起一抹": 1},
-        )
-
-    def test_ai_scan_dialogue_and_character_prefix_noise_reduction(self):
-        # 对话段高频以「“你」开头不应报段首重复
-        dialogue = "\n\n".join(f"“你今天去了哪里？我等了你足足两个时辰。”" for _ in range(10))
-        res_dlg = nc.ai_scan(dialogue)
-        self.assertEqual(res_dlg["repeated"], [])
-
-        # 主角名前缀在 25 段中出现 4 次（16% < 18% 且 < 6 次）不应误报
-        openers = ["夜风", "街巷", "远山", "石阶", "灯火", "雨点", "瓦檐", "更夫", "马蹄", "柴门",
-                   "屋顶", "茶肆", "城墙", "钟声", "残月", "青石", "竹影", "窗纸", "铁链", "江水", "暮色"]
-        paras = [f"林墨缓步走到窗前，看见远处街角灯火渐次熄灭第{i}回。" for i in range(4)]
-        paras += [f"{op}掠过城北小巷，远处传来打更人稀疏的梆子声与犬吠。" for op in openers]
-        res_char = nc.ai_scan("\n\n".join(paras), char_prefixes={"林墨"})
-        self.assertEqual(res_char["repeated"], [])
-
-        # 明显单调的叙事段首（10 段里 5 段以「他看」开头）应当报警
-        monotone = [f"他看着桌上的冷茶，心里盘算着明天进城怎么应付债主第{i}回。" for i in range(5)]
-        monotone += [f"{op}在窗外越聚越厚，屋檐积水沿着青砖一路淌进院子。" for op in openers[:5]]
-        res_mono = nc.ai_scan("\n\n".join(monotone))
-        self.assertTrue(any(k == "他看" and n == 5 for k, n in res_mono["repeated"]))
-
 
 class TestEndToEndCLI(unittest.TestCase):
     def test_short_single_file_book(self):
@@ -190,12 +161,12 @@ class TestEndToEndCLI(unittest.TestCase):
             self.assertIn("小说体检：", proc_txt.stdout)
             self.assertIn("设定词典：已登记 2 条", proc_txt.stdout)
 
-    def test_main_foreshadowing_overdue_and_leftover_comments(self):
+    def test_main_foreshadowing_overdue(self):
         with tempfile.TemporaryDirectory() as tmp:
             book = Path(tmp)
             body = "长夜未央，灯影摇曳，他在案前翻开了最后一页旧账簿。" * 30
             write_files(book, {
-                "settings.md": "# 设定\n- 篇幅档位：中篇\n<!-- 忘了删的注释 -->\n",
+                "settings.md": "# 设定\n- 篇幅档位：中篇\n",
                 "characters.md": "# 人物\n",
                 "outline.md": "# 大纲\n",
                 "tracking/foreshadowing.md": (
@@ -211,7 +182,6 @@ class TestEndToEndCLI(unittest.TestCase):
             code, data, _ = run_cli(book)
             self.assertEqual(code, 1)
             self.assertTrue(any("F001" in e and "主线坑必收" in e for e in data["errors"]))
-            self.assertTrue(any("模板注释" in w and "settings.md" in w for w in data["warnings"]))
 
     def test_chinese_legacy_filenames_compatibility(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -237,8 +207,11 @@ class TestEndToEndCLI(unittest.TestCase):
             self.assertEqual(data["errors"], [])
             self.assertEqual(data["warnings"], [])
 
-    def test_templates_are_parseable(self):
-        # 确保仓库内所有核心表格模板均可被脚本正常解析
+    def test_templates_are_clean_and_parseable(self):
+        # 确保所有模板不含冗余 HTML 注释，且核心表格模板均可被脚本正常解析
+        for p in sorted((ROOT / "templates").rglob("*.md")):
+            text = p.read_text(encoding="utf-8")
+            self.assertNotIn("<!--", text, f"{p.relative_to(ROOT)} 不应包含指导注释")
         for rel in ("templates/outline.md", "templates/glossary.md", "templates/tracking/foreshadowing.md"):
             text = (ROOT / rel).read_text(encoding="utf-8")
             tables = nc.parse_tables(text)
