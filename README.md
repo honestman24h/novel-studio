@@ -21,7 +21,7 @@ novel-studio/
 │       ├── foreshadowing.md  伏笔表
 │       ├── timeline.md       时间线 + 知情人名单 + 世界状态
 │       ├── progress.md       进度与草稿待落盘变更
-│       └── summaries.md      章节摘要（50 章+可拆为 summaries/vol-*.md）
+│       └── summaries.md      章节摘要（进第 2 卷或 40 章+可拆为 summaries/vol-*.md）
 ├── scripts/
 │   ├── novel_check.py        项目体检脚本（Python ≥3.8，零依赖，支持 uv run）
 │   └── novel_context.py      长篇上下文按需打包脚本（50 章+可选，Python ≥3.8）
@@ -35,7 +35,7 @@ novel-studio/
 
 ## Python 辅助脚本（只读，零依赖）
 
-兼容英文默认命名、中文旧名（`设定.md`、`追踪/`、`正文/`）、短篇单正文文件、独立 `glossary.md` 与分卷 `tracking/summaries/*.md`。可用 `python3` / `python` / `uv run --no-project` 运行：
+兼容英文默认命名、中文旧名（`设定.md`、`追踪/`、`正文/`）、短篇单正文文件、按卷章节子目录（`chapters/vol-01/*.md` 及混合布局）、独立 `glossary.md` 与分卷 `tracking/summaries/*.md`。可用 `python3` / `python` / `uv run --no-project` 运行：
 
 ```sh
 # 项目体检（退出码：0 无错误 / 1 有错误 / 2 参数错误）
@@ -46,11 +46,11 @@ python3 scripts/novel_context.py <书目录> [--chapter N] [--chars 人物1,人�
 ```
 
 `novel_check.py` 检查项：
-- 纯正文汉字数与异常短章（自动跳过楔子/序章/番外）
-- 按档位核对必备档案、章节重号与断号
+- 纯正文汉字数、分卷汇总与异常短章（自动跳过楔子/序章/番外）
+- 按档位核对必备档案、跨卷章节重号与断号
 - 伏笔字段完整性与逾期（支持范围/卷号，**主线逾期报错**）及词典「计划揭示」逾期
 - 长篇摘要覆盖率（兼容分卷，宽容当前草稿章）与进度同步
-- 活跃档案偏胖温和提醒（超 ~1.2 万字或单文件摘要超 40 章提示拆档）
+- 活跃档案与分卷温和提醒（进入第 2 卷未分卷、平铺超 40 章或活跃档案超 ~1.2 万字时提示拆分）
 
 ### 运行测试
 

@@ -68,6 +68,22 @@ class TestHelpers(unittest.TestCase):
         text = "# 第001章 标题不算字\n\n<!-- 注释不算字 -->\n正文五个字。\n"
         self.assertEqual(nc.count_chars(text, exclude_headings=True), 5)
 
+    def test_parse_volume_number(self):
+        cases = [
+            ("第一卷《入城》", 1),
+            ("第二卷《暗流》（共 5 卷）", 2),
+            ("第十卷", 10),
+            ("第十二卷", 12),
+            ("第二十三卷", 23),
+            ("第 3 卷", 3),
+            ("vol-02-南下", 2),
+            ("序卷", None),
+            ("", None),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(nc.parse_volume_number(raw), expected)
+
 
 class TestEndToEndCLI(unittest.TestCase):
     def test_short_single_file_book(self):
@@ -249,6 +265,134 @@ class TestEndToEndCLI(unittest.TestCase):
             self.assertEqual(data["errors"], [])
             self.assertTrue(any("tracking/summaries.md" in w and "按卷拆" in w for w in data["warnings"]))
             self.assertTrue(any("characters.md" in w and "archive/" in w for w in data["warnings"]))
+
+    def test_volume_subdirs_hybrid_ignored_and_cross_vol_duplicate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = Path(tmp)
+            body = "北风吹过荒驿，马灯在廊下摇晃，远山轮廓隐在雪雾里。" * 30
+            sum_body = "本章主角完成北城阶段性调查并从旧驿暗格取得关键信物，确认粮道失守另有隐情，为下一卷南下埋下直接动机与伏笔，同时确立了后续行动路线。"
+            write_files(book, {
+                "settings.md": "# 设定\n- 篇幅档位：长篇\n",
+                "characters.md": "# 人物\n## 林墨 · 驿使\n",
+                "outline.md": "# 大纲\n",
+                "tracking/foreshadowing.md": (
+                    "| 编号 | 伏笔 | 埋点章 | 计划回收章 | 重要度 | 状态 |\n"
+                    "|---|---|---|---|---|---|\n"
+                    "| F001 | 线索 | 第1章 | 第20章 | 主线 | 待回收 |\n"
+                ),
+                "tracking/timeline.md": "# 时间线\n",
+                "tracking/progress.md": "# 进度\n- 当前章节：第3章（已定稿）\n- 当前卷：第二卷《南下》\n",
+                "tracking/summaries/vol-01.md": f"# 第一卷\n\n## 第001章 入城\n{sum_body}\n\n## 第002章 破局\n{sum_body}\n",
+                "tracking/summaries/vol-02.md": f"# 第二卷\n\n## 第003章 启程\n{sum_body}\n",
+                # 混合布局 + 中文卷目录 + 被忽略的 extras/backup 目录（不应撞号）
+                "chapters/000-楔子.md": "# 楔子\n\n十年前的一场大雪。\n",
+                "chapters/vol-01/001-入城.md": f"# 第001章 入城\n\n{body}\n",
+                "chapters/vol-01/002-破局.md": f"# 第002章 破局\n\n{body}\n",
+                "chapters/vol-02-南下/003-启程.md": f"# 第003章 启程\n\n{body}\n",
+                "chapters/extras/001-番外.md": f"# 番外\n\n{body}\n",
+                "chapters/backup/002-旧稿.md": f"# 旧稿\n\n{body}\n",
+            })
+            code, data, err = run_cli(book)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(data["errors"], [])
+            self.assertEqual(data["warnings"], [])
+            self.assertEqual([c["num"] for c in data["chapters"]], [0, 1, 2, 3])
+            self.assertEqual([c["vol"] for c in data["chapters"]], [None, "vol-01", "vol-01", "vol-02-南下"])
+            self.assertTrue(any(i.startswith("分卷：") and "vol-01" in i and "vol-02-南下" in i for i in data["infos"]))
+
+            # 跨卷上下文打包应自动衔接 vol-01/002 与 vol-02-南下/003
+            proc_ctx = subprocess.run(
+                [sys.executable, str(CTX_SCRIPT), str(book), "--json"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(proc_ctx.returncode, 0, proc_ctx.stderr)
+            ctx_payload = json.loads(proc_ctx.stdout)
+            self.assertEqual(ctx_payload["meta"]["targetChapter"], 4)
+            recent_sec = next(s["content"] for s in ctx_payload["sections"] if s["title"] == "最近章节衔接")
+            self.assertIn("chapters/vol-01/002-破局.md", recent_sec)
+            self.assertIn("chapters/vol-02-南下/003-启程.md", recent_sec)
+
+            # 制造跨卷重号，错误应携带相对路径定位到两卷
+            write_files(book, {"chapters/vol-02-南下/002-撞号.md": f"# 第002章 撞号\n\n{body}\n"})
+            code_dup, data_dup, _ = run_cli(book)
+            self.assertEqual(code_dup, 1)
+            self.assertTrue(any(
+                "chapters/vol-01/002-破局.md" in e and "chapters/vol-02-南下/002-撞号.md" in e
+                for e in data_dup["errors"]
+            ))
+
+    def test_vol2_and_flat_chapter_bloat_warnings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = Path(tmp)
+            body = "秋雨连绵，石阶生苔，灯火映出檐下水滴。" * 30
+            sum_body = "本章交代主角离开旧城踏入新地界，从沿途商队口中得知上游水闸异变并结识新同行者，正式开启新阶段主线冲突与深入调查。"
+            base_files = {
+                "settings.md": "# 设定\n- 篇幅档位：长篇\n",
+                "characters.md": "# 人物\n",
+                "outline.md": "# 大纲\n",
+                "tracking/foreshadowing.md": (
+                    "| 编号 | 伏笔 | 埋点章 | 计划回收章 | 重要度 | 状态 |\n"
+                    "|---|---|---|---|---|---|\n"
+                    "| F001 | 线索 | 第1章 | 第100章 | 主线 | 待回收 |\n"
+                ),
+                "tracking/timeline.md": "# 时间线\n",
+                "tracking/progress.md": "# 进度\n- 当前章节：第3章（已定稿）\n- 当前卷：第一卷《入城》\n",
+                "tracking/summaries.md": (
+                    f"# 章节摘要\n\n## 第001章 一\n{sum_body}\n\n"
+                    f"## 第002章 二\n{sum_body}\n\n## 第003章 三\n{sum_body}\n"
+                ),
+                "chapters/001-一.md": f"# 第001章 一\n\n{body}\n",
+                "chapters/002-二.md": f"# 第002章 二\n\n{body}\n",
+                "chapters/003-三.md": f"# 第003章 三\n\n{body}\n",
+            }
+            write_files(book, base_files)
+            # 第一卷扁平不应报警
+            code1, data1, err1 = run_cli(book)
+            self.assertEqual(code1, 0, err1)
+            self.assertEqual(data1["warnings"], [])
+
+            # 进入第二卷且仍全平铺：温和提示 chapters/ 与 summaries.md 按卷拆
+            write_files(book, {
+                "tracking/progress.md": "# 进度\n- 当前章节：第3章（已定稿）\n- 当前卷：第二卷《南下》\n",
+            })
+            code2, data2, _ = run_cli(book)
+            self.assertEqual(code2, 0)
+            self.assertTrue(any("已进入第2卷" in w and "chapters/" in w for w in data2["warnings"]))
+            self.assertTrue(any("已进入第2卷" in w and "tracking/summaries.md" in w for w in data2["warnings"]))
+
+            # 新卷启用子目录（混合过渡）+ 拆摘要后，第二卷提醒消失
+            write_files(book, {
+                "chapters/vol-02/004-四.md": f"# 第004章 四\n\n{body}\n",
+                "tracking/summaries/vol-02.md": f"# 第二卷\n\n## 第004章 四\n{sum_body}\n",
+                "tracking/progress.md": "# 进度\n- 当前章节：第4章（已定稿）\n- 当前卷：第二卷《南下》\n",
+            })
+            code3, data3, _ = run_cli(book)
+            self.assertEqual(code3, 0)
+            self.assertFalse(any("已进入第2卷" in w for w in data3["warnings"]))
+
+        # 未写当前卷但平铺超 40 章时也应触发平铺过多提醒
+        with tempfile.TemporaryDirectory() as tmp2:
+            book2 = Path(tmp2)
+            body = "秋雨连绵，石阶生苔，灯火映出檐下水滴。" * 25
+            files = {
+                "settings.md": "# 设定\n- 篇幅档位：中篇\n",
+                "characters.md": "# 人物\n",
+                "outline.md": "# 大纲\n",
+                "tracking/foreshadowing.md": (
+                    "| 编号 | 伏笔 | 埋点章 | 计划回收章 | 重要度 | 状态 |\n"
+                    "|---|---|---|---|---|---|\n"
+                    "| F001 | 线索 | 第1章 | 第100章 | 主线 | 待回收 |\n"
+                ),
+                "tracking/timeline.md": "# 时间线\n",
+                "tracking/summaries.md": "# 摘要\n",
+                "tracking/progress.md": "# 进度\n- 当前章节：第42章（已定稿）\n",
+            }
+            for i in range(1, 43):
+                files[f"chapters/{i:03d}-章{i}.md"] = f"# 第{i:03d}章\n\n{body}\n"
+            write_files(book2, files)
+            code4, data4, err4 = run_cli(book2)
+            self.assertEqual(code4, 0, err4)
+            self.assertTrue(any("chapters/" in w and "42 章" in w and "按卷拆分子目录" in w for w in data4["warnings"]))
 
 
 class TestNovelContextPack(unittest.TestCase):

@@ -14,7 +14,7 @@
 | `tracking/foreshadowing.md` | 可并入大纲 | 必备 | 必备 |
 | `tracking/timeline.md`（时间线 + 知情人 + 世界状态） | 可省 | 建议 | 必备 |
 | `tracking/progress.md` | 可省 | 必备 | 必备 |
-| `tracking/summaries.md`（或 `summaries/vol-*.md`） | 可省 | 建议 | 必备（50 章+按卷拆） |
+| `tracking/summaries.md`（或 `summaries/vol-*.md`） | 可省 | 建议 | 必备（进第 2 卷或 40 章+按卷拆） |
 | `ideas.md` | 可选 | 可选 | 可选 |
 
 强设定题材（玄幻/仙侠/历史/战争/末世/科幻）无论篇幅，动笔前须写清力量/规则体系（等级刻度、上限与代价）。
@@ -47,15 +47,16 @@
    - **摘要**（长篇）：补写本章 300–500 字正式摘要。
    - **进度**：改标「已定稿」，清空「草稿待落盘变更」，重跑 `novel_check.py`。
 
-## 四、超长篇（50 章+）拆档与按需检索
+## 四、分卷与超长篇拆档与按需检索
 
-前期不必拆分；超 50 章或体检提示档案偏胖时按需瘦身：
+第一卷或前期保持扁平（`chapters/NNN-标题.md` 与单文件 `tracking/summaries.md`），不必提前建空卷目录；**进入第 2 卷时**（或单目录/单文件超 40 章、体检提示偏胖时），结合卷末整理按需拆分：
 
 - **物理拆档**（冷数据迁出原文件，勿堆文末占位）：
-  - 词典独立为 `glossary.md`；
-  - 摘要按卷拆为 `tracking/summaries/vol-01.md` 等（脚本自动全量扫描）；
-  - 往卷章纲 → `archive/outlines-vol-01.md`；退场配角 → `archive/characters-retired.md`；已完结伏笔 → `tracking/archive/foreshadowing-done.md`；往卷时间线与已公开旧秘密 → `tracking/archive/timeline-vol-01.md`。
-- **卷末轻整理**：在卷摘要顶补 300–600 字 `## 本卷梗概`；将主要角色本卷情绪弧线压成 1 句卷级总结；外迁冷数据。
+  - **正文章节按卷分目录**：`chapters/vol-01/NNN-标题.md`、`chapters/vol-02/NNN-标题.md`（或 `vol-01-卷名/`，兼容中文卷目录名），**全书章号保持连续**；搬迁旧章须经用户确认，也可保留旧卷原地不动、仅从新卷启用（脚本兼容混合布局，并自动跳过 `extras/`/`番外/` 等非主线子目录）；
+  - **摘要按卷拆**：`tracking/summaries/vol-01.md` 等（脚本自动全量扫描）；
+  - **词典独立**：移出 `outline.md` 单独维护 `glossary.md`；
+  - **冷数据外迁**：往卷章纲 → `archive/outlines-vol-01.md`；退场配角 → `archive/characters-retired.md`；已完结伏笔 → `tracking/archive/foreshadowing-done.md`；往卷时间线与已公开旧秘密 → `tracking/archive/timeline-vol-01.md`。
+- **卷末轻整理**：在卷摘要顶补 300–600 字 `## 本卷梗概`；将主要角色本卷情绪弧线压成 1 句卷级总结；顺手按卷分目录并外迁冷数据。
 - **定向检索**：写新章前运行 `scripts/novel_context.py <书目录>` 按字数预算切出出场人物、活跃伏笔、命中词典与早期摘要，细节存疑再精准回查正文。
 
 ## 五、跨章改稿（吃书 / Retcon）联动

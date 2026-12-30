@@ -45,8 +45,14 @@ SINGLE_STORY_PREFERRED = {
     "story.md", "正文.md", "novel.md", "manuscript.md", "text.md", "draft.md",
 }
 SPECIAL_CHAPTER_RE = re.compile(r"(楔子|序章|序幕|引子|尾声|番外|后记)")
+IGNORED_CHAPTER_SUBDIRS = {
+    "archive", "backup", "drafts", "extras",
+    "番外", "归档", "备份", "草稿",
+}
+CN_DIGITS = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 ARCHIVE_BLOAT_CHARS = 12000
 SUMMARY_SINGLE_FILE_MAX_CHAPTERS = 40
+FLAT_CHAPTER_DIR_MAX = 40
 
 
 def strip_comments(text: str) -> str:
@@ -172,39 +178,81 @@ def collect_summary_files(book: Path):
     return files
 
 
+def parse_volume_number(s):
+    """解析卷号：支持「第二卷」「第2卷」「vol-02」等，无法识别返回 None。"""
+    text = clean_md_inline(strip_comments(str(s or "")))
+    if not text:
+        return None
+    m = re.search(r"第\s*(\d+)\s*卷|vol[-_\s]*(\d+)", text, re.I)
+    if m:
+        return int(m.group(1) or m.group(2))
+    m_cn = re.search(r"第\s*([一二两三四五六七八九十零]+)\s*卷", text)
+    if m_cn:
+        cn = m_cn.group(1)
+        if "十" not in cn:
+            val = 0
+            for ch in cn:
+                val = val * 10 + CN_DIGITS.get(ch, 0)
+            return val or None
+        left, _, right = cn.partition("十")
+        tens = CN_DIGITS.get(left, 1) if left else 1
+        ones = CN_DIGITS.get(right, 0) if right else 0
+        return tens * 10 + ones
+    return None
+
+
+def _chapter_candidates(base_dir: Path, allow_subdirs: bool):
+    """列出章节候选文件：根目录 *.md +（可选）一层非忽略子目录下的 *.md。"""
+    items = [(f, None) for f in sorted(base_dir.glob("*.md"))]
+    if allow_subdirs:
+        for child in sorted(base_dir.iterdir()):
+            if not child.is_dir():
+                continue
+            if child.name.startswith(".") or child.name.lower() in IGNORED_CHAPTER_SUBDIRS:
+                continue
+            for f in sorted(child.glob("*.md")):
+                items.append((f, child.name))
+    return items
+
+
 def find_chapters(book: Path):
-    """查找章节文件；若无分章命名，兼容短篇单正文文件。"""
+    """查找章节文件：支持扁平 chapters/*.md、按卷子目录 chapters/vol-01/*.md 及混合布局，兼容短篇单正文文件。"""
     for sub in ("chapters", "正文", "."):
         d = book / sub
         if not d.is_dir():
             continue
         files = []
-        for f in sorted(d.glob("*.md")):
+        for f, vol in _chapter_candidates(d, allow_subdirs=(sub != ".")):
             m = re.search(r"第(\d+)章", f.name) or re.match(r"^(\d+)[-_.\s]", f.name)
             if m:
                 files.append({
                     "path": f,
-                    "rel": str(Path(sub) / f.name) if sub != "." else f.name,
+                    "rel": f.relative_to(book).as_posix(),
+                    "vol": vol,
                     "num": int(m.group(1)),
                     "name": f.name,
                     "single_file": False,
                 })
         if files:
-            return sorted(files, key=lambda c: (c["num"], c["name"]))
+            return sorted(files, key=lambda c: (c["num"], c["rel"]))
 
     for sub in ("chapters", "正文"):
         d = book / sub
         if not d.is_dir():
             continue
-        cands = list(sorted(d.glob("*.md")))
+        cands = [
+            (f, vol) for f, vol in _chapter_candidates(d, allow_subdirs=True)
+            if f.name.lower() not in KNOWN_ARCHIVE_NAMES
+        ]
         if cands:
             return [{
                 "path": f,
-                "rel": str(Path(sub) / f.name),
+                "rel": f.relative_to(book).as_posix(),
+                "vol": vol,
                 "num": idx,
                 "name": f.name,
                 "single_file": len(cands) == 1,
-            } for idx, f in enumerate(cands, start=1)]
+            } for idx, (f, vol) in enumerate(cands, start=1)]
 
     root_cands = [
         f for f in sorted(book.glob("*.md"))
@@ -217,6 +265,7 @@ def find_chapters(book: Path):
         return [{
             "path": f,
             "rel": f.name,
+            "vol": None,
             "num": 1,
             "name": f.name,
             "single_file": True,
@@ -269,9 +318,19 @@ def detect_target_chapter_chars(book: Path):
     return None
 
 
-def check_archive_bloat(book: Path):
-    """活跃档案体量偏胖时给出温和的拆档/打包提示（仅警告，不阻断）。"""
+def check_archive_bloat(book: Path, chapters=None, current_vol=None):
+    """活跃档案或平铺章节目录偏胖（或进入第 2 卷）时给出温和的分卷/拆档提示（仅警告，不阻断）。"""
     tips = []
+    if current_vol is None:
+        _, prog = read_first(book, *ARCHIVE_PATHS["progress"])
+        current_vol = parse_volume_number(extract_field(prog, "当前卷")) if prog else None
+    if chapters is None:
+        chapters = find_chapters(book)
+
+    has_split_summaries = any(
+        (book / d).is_dir() and any((book / d).glob("*.md"))
+        for d in ARCHIVE_PATHS["summaries_dir"]
+    )
     for rel in ARCHIVE_PATHS["summaries_file"]:
         p = book / rel
         if not p.is_file():
@@ -283,6 +342,28 @@ def check_archive_bloat(book: Path):
             tips.append(
                 f"「{rel}」体量偏大（约 {n_chars} 字 / {n_chs} 章），"
                 "可按卷拆到 tracking/summaries/vol-01.md 等以减轻上下文负担"
+            )
+        elif current_vol is not None and current_vol >= 2 and not has_split_summaries and n_chs > 0:
+            tips.append(
+                f"已进入第{current_vol}卷，「{rel}」可按卷拆到 tracking/summaries/vol-01.md 等以减轻上下文负担"
+            )
+
+    flat_chapters = [
+        c for c in chapters
+        if not c.get("single_file") and c.get("vol") is None and c["rel"].startswith(("chapters/", "正文/"))
+    ]
+    has_vol_dirs = any(c.get("vol") for c in chapters)
+    if flat_chapters:
+        ch_root = "正文/" if flat_chapters[0]["rel"].startswith("正文/") else "chapters/"
+        if len(flat_chapters) > FLAT_CHAPTER_DIR_MAX:
+            tips.append(
+                f"「{ch_root}」根目录平铺已达 {len(flat_chapters)} 章，"
+                "可按卷拆分子目录（如 chapters/vol-01/、chapters/vol-02/），保持全书章号连续"
+            )
+        elif current_vol is not None and current_vol >= 2 and len(flat_chapters) >= 2 and not has_vol_dirs:
+            tips.append(
+                f"已进入第{current_vol}卷，「{ch_root}」仍全平铺（{len(flat_chapters)} 章），"
+                "可顺手按卷拆分子目录（如 chapters/vol-01/、chapters/vol-02/），保持全书章号连续"
             )
 
     file_hints = [
@@ -336,6 +417,13 @@ def main():
     else:
         infos.append(f"章节数：{len(chapters)}；累计汉字：{total}")
     if stats and not is_single:
+        if any(c.get("vol") for c in stats):
+            vol_stats = {}
+            for c in stats:
+                k = c["vol"] or "（根目录）"
+                cnt, chars = vol_stats.get(k, (0, 0))
+                vol_stats[k] = (cnt + 1, chars + c["chars"])
+            infos.append("分卷：" + "、".join(f"{k}（{cnt} 章 / {chars} 字）" for k, (cnt, chars) in vol_stats.items()))
         lens = [c["chars"] for c in stats]
         avg = round(total / len(stats))
         target_hint = f"（目标单章下限 {target_ch_chars}）" if target_ch_chars else ""
@@ -343,15 +431,16 @@ def main():
         for c in stats:
             if SPECIAL_CHAPTER_RE.search(c["name"]) or c["num"] == 0:
                 continue
+            disp = f"{c['vol']}/{c['name']}" if c.get("vol") else c["name"]
             if target_ch_chars:
                 if c["chars"] < target_ch_chars * 0.5:
                     warnings.append(
-                        f"「{c['name']}」仅 {c['chars']} 字，不足目标单章字数（{target_ch_chars}）一半，疑似未写完或偏短"
+                        f"「{disp}」仅 {c['chars']} 字，不足目标单章字数（{target_ch_chars}）一半，疑似未写完或偏短"
                     )
             elif len(stats) >= 2 and c["chars"] < avg * 0.5:
-                warnings.append(f"「{c['name']}」仅 {c['chars']} 字，不足平均一半，疑似未写完或水章")
+                warnings.append(f"「{disp}」仅 {c['chars']} 字，不足平均一半，疑似未写完或水章")
     elif not stats:
-        warnings.append("未找到章节或正文文件（chapters/ 或 正文/ 下的 NNN-*.md / 第NNN章*.md，或短篇单正文文件）")
+        warnings.append("未找到章节或正文文件（chapters/ 或 正文/ 下的 NNN-*.md / 第NNN章*.md，支持按卷子目录）")
 
     # 2. 档案齐全度
     def has_any(rels):
@@ -387,9 +476,9 @@ def main():
         seen = {}
         for c in chapters:
             if c["num"] in seen:
-                errors.append(f"章号重复：第{c['num']}章（{seen[c['num']]} 与 {c['name']}）")
+                errors.append(f"章号重复：第{c['num']}章（{seen[c['num']]} 与 {c['rel']}）")
             else:
-                seen[c["num"]] = c["name"]
+                seen[c["num"]] = c["rel"]
         positive_nums = [n for n in seen if n > 0]
         if positive_nums:
             missing = [i for i in range(1, max(positive_nums) + 1) if i not in seen]
@@ -503,8 +592,9 @@ def main():
             elif n < 50:
                 warnings.append(f"第{c['num']}章 摘要过短（{n} 字），疑似占位")
 
-    # 8. 活跃档案体积提醒
-    warnings.extend(check_archive_bloat(book))
+    # 8. 活跃档案与分卷提醒
+    current_vol = parse_volume_number(extract_field(prog, "当前卷")) if prog else None
+    warnings.extend(check_archive_bloat(book, chapters=chapters, current_vol=current_vol))
 
     # 输出
     if args.json:
@@ -514,7 +604,10 @@ def main():
             "totalChars": total,
             "targetChapterChars": target_ch_chars,
             "isDraft": is_draft,
-            "chapters": [{"rel": c["rel"], "num": c["num"], "name": c["name"], "chars": c["chars"]} for c in stats],
+            "chapters": [
+                {"rel": c["rel"], "vol": c.get("vol"), "num": c["num"], "name": c["name"], "chars": c["chars"]}
+                for c in stats
+            ],
             "errors": errors,
             "warnings": warnings,
             "infos": infos,
@@ -527,7 +620,8 @@ def main():
             print("-- 各章字数 --")
             for c in stats:
                 label = c["rel"] if c.get("single_file") else f"第{c['num']:03d}章"
-                print(f"  {label}  {c['chars']} 字  {c['name']}")
+                disp = f"{c['vol']}/{c['name']}" if c.get("vol") else c["name"]
+                print(f"  {label}  {c['chars']} 字  {disp}")
         print(f"-- 结果：{len(errors)} 错误 / {len(warnings)} 警告 --")
         for e in errors:
             print("  ❌ " + e)

@@ -16,9 +16,9 @@ description: 通用中文小说写作助手。当用户要开新书、写短篇/
 |---|---|---|---|
 | 短篇 | ≤3 万 | 单篇完整结局，核心冲突 + 反转（按流派调） | 精简：`settings.md` + `outline.md`（或合并为 `archive.md` + 单正文文件） |
 | 中篇 | 3 万–10 万 | 多支线、完整成长弧，分章且章尾有落点 | `settings` + `characters` + `outline` + `tracking/{foreshadowing,progress}` |
-| 长篇 | 10 万+ | 商业流走黄金三章，卷有入卷钩与出卷爆点 | 全套档案（必备 `timeline`、`summaries`）；50 章+按卷拆分 |
+| 长篇 | 10 万+ | 商业流走黄金三章，卷有入卷钩与出卷爆点 | 全套档案（必备 `timeline`、`summaries`）；进入第 2 卷或 40–50 章+按卷拆分 |
 
-- **默认目录**：`<书名>/` 下放 `settings.md`、`characters.md`、`outline.md`、`glossary.md`（长篇推荐独立）、`ideas.md`（可选）、`tracking/{foreshadowing,timeline,progress,summaries}.md`、`chapters/NNN-标题.md`。已有目录结构时**就地映射，不搬迁**。
+- **默认目录**：`<书名>/` 下放 `settings.md`、`characters.md`、`outline.md`、`glossary.md`（长篇推荐独立）、`ideas.md`（可选）、`tracking/{foreshadowing,timeline,progress,summaries}.md`、`chapters/NNN-标题.md`（进入第 2 卷后可按卷分目录 `chapters/vol-01/NNN-标题.md`，全书章号连续）。已有目录结构时**就地映射，不搬迁**。
 - **建档与格式**：直接复制 [templates/](templates/) 按档位裁剪；正文纯 Markdown，段落间空一行，不加缩进、装饰符或分隔线，备注与备选不混入正文。
 - **字数**：有平台要求按平台定；否则单章字数默认对齐已有章，新书先与用户确认。
 
