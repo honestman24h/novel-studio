@@ -61,6 +61,7 @@ IGNORED_CHAPTER_SUBDIRS = {
     "archive", "backup", "drafts", "extras",
     "番外", "归档", "备份", "草稿",
 }
+EXTRA_CHAPTER_SUBDIRS = ("extras", "番外")
 CN_DIGITS = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 ARCHIVE_BLOAT_CHARS = 12000
 SUMMARY_SINGLE_FILE_MAX_CHAPTERS = 40
@@ -288,6 +289,37 @@ def find_chapters(book: Path):
     return []
 
 
+def find_extras(book: Path):
+    """查找独立番外文件（chapters/extras/、chapters/番外/、正文/extras/、正文/番外/ 及根下 extras/、番外/），不占正文章号。"""
+    seen = set()
+    extras = []
+    search_bases = [book / "chapters", book / "正文", book]
+    for base in search_bases:
+        if not base.is_dir():
+            continue
+        for sub_name in EXTRA_CHAPTER_SUBDIRS:
+            d = base / sub_name
+            if not d.is_dir():
+                continue
+            for f in sorted(d.glob("*.md")):
+                if f.name.lower() in KNOWN_ARCHIVE_NAMES:
+                    continue
+                resolved = f.resolve()
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                extras.append({
+                    "path": f,
+                    "rel": f.relative_to(book).as_posix(),
+                    "vol": sub_name,
+                    "num": 0,
+                    "name": f.name,
+                    "single_file": False,
+                    "is_extra": True,
+                })
+    return extras
+
+
 def is_book_dir(d: Path) -> bool:
     """判断目录本身是否为小说书目录（兼容单书根目录与子目录，避免把 README/AGENTS 误判为书）。"""
     if not d.is_dir():
@@ -318,7 +350,9 @@ def discover_books(root: Path):
 def summarize_book_status(book: Path, root: Path):
     """提取单部小说的断点恢复摘要，供 --list 快速展示。"""
     chapters = find_chapters(book)
+    extras = find_extras(book)
     total = sum(count_chars(read_text(c["path"]) or "", exclude_headings=True) for c in chapters)
+    extra_total = sum(count_chars(read_text(e["path"]) or "", exclude_headings=True) for e in extras)
     tier, _ = detect_tier(book, total, None)
     _, prog = read_first(book, *ARCHIVE_PATHS["progress"])
     ch_field = extract_field(prog, "当前章节") if prog else None
@@ -338,6 +372,8 @@ def summarize_book_status(book: Path, root: Path):
         "chapterCount": len(chapters),
         "latestChapter": latest_ch,
         "totalChars": total,
+        "extraCount": len(extras),
+        "extraTotalChars": extra_total,
         "currentChapter": ch_field,
         "currentVolume": cur_vol,
         "isDraft": is_draft,
@@ -702,8 +738,9 @@ def main():
             for it in items:
                 status = it["currentChapter"] or f"第{it['latestChapter']}章"
                 draft_tag = " [草稿待收口]" if it["isDraft"] or it["hasPendingDraft"] else ""
+                extra_tag = f" + {it['extraCount']}番外({it['extraTotalChars']}字)" if it.get("extraCount") else ""
                 print(
-                    f"  - {it['path']}  [{it['tierName']}]  {it['chapterCount']}章 / {it['totalChars']}字"
+                    f"  - {it['path']}  [{it['tierName']}]  {it['chapterCount']}章 / {it['totalChars']}字{extra_tag}"
                     f"  进度：{status}{draft_tag}"
                 )
                 if it["nextStep"]:
@@ -737,11 +774,19 @@ def main():
 
     # 1. 字数统计与异常短章/过长章
     infos.append(f"档位：{TIER_NAMES[tier]}（{tier_source}）")
+    extras = find_extras(book)
+    extra_stats = [
+        {**e, "chars": count_chars(read_text(e["path"]) or "", exclude_headings=True)}
+        for e in extras
+    ]
+    extra_total = sum(e["chars"] for e in extra_stats)
     is_single = len(chapters) == 1 and chapters[0].get("single_file")
     if is_single:
         infos.append(f"正文文件：{chapters[0]['rel']}；累计汉字：{total}")
     else:
         infos.append(f"章节数：{len(chapters)}；累计汉字：{total}")
+    if extra_stats:
+        infos.append(f"番外：{len(extra_stats)} 篇 / {extra_total} 字（独立于正文章号）")
     if stats and not is_single:
         if any(c.get("vol") for c in stats):
             vol_stats = {}
@@ -936,8 +981,8 @@ def main():
     current_vol = parse_volume_number(extract_field(prog, "当前卷")) if prog else None
     warnings.extend(check_archive_bloat(book, chapters=chapters, current_vol=current_vol))
 
-    # 9. 正文格式与文风漂移体检（温和警告，不阻断退出码）
-    style_warnings, style_summary = check_prose_hygiene(chapters, settings_text)
+    # 9. 正文与番外格式/文风漂移体检（温和警告，不阻断退出码）
+    style_warnings, style_summary = check_prose_hygiene(chapters + extras, settings_text)
     warnings.extend(style_warnings)
 
     # 输出
@@ -946,12 +991,17 @@ def main():
             "book": str(book),
             "tier": tier,
             "totalChars": total,
+            "extraTotalChars": extra_total,
             "targetChapterChars": target_ch_chars,
             "targetChapterMaxChars": target_ch_max,
             "isDraft": is_draft,
             "chapters": [
                 {"rel": c["rel"], "vol": c.get("vol"), "num": c["num"], "name": c["name"], "chars": c["chars"]}
                 for c in stats
+            ],
+            "extras": [
+                {"rel": e["rel"], "name": e["name"], "chars": e["chars"]}
+                for e in extra_stats
             ],
             "styleChecks": style_summary,
             "errors": errors,
@@ -968,6 +1018,10 @@ def main():
                 label = c["rel"] if c.get("single_file") else f"第{c['num']:03d}章"
                 disp = f"{c['vol']}/{c['name']}" if c.get("vol") else c["name"]
                 print(f"  {label}  {c['chars']} 字  {disp}")
+        if extra_stats:
+            print("-- 番外字数 --")
+            for e in extra_stats:
+                print(f"  番外  {e['chars']} 字  {e['rel']}")
         print(f"-- 结果：{len(errors)} 错误 / {len(warnings)} 警告 --")
         for e in errors:
             print("  ❌ " + e)

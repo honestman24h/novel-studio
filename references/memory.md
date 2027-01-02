@@ -40,7 +40,7 @@
 前期保持扁平（`chapters/NNN-标题.md`、`tracking/summaries.md`）；进入第 2 卷或超 40 章/体检偏胖时按需拆档：
 
 - **物理拆档**（冷数据迁出原文件，勿堆文末）：
-  - 章节按卷建 `chapters/vol-01/NNN-标题.md`（兼容中文卷目录名与混合过渡，全书章号连续，搬迁旧章先确认；自动跳过 `extras/`/`番外/` 等子目录）；
+  - 章节按卷建 `chapters/vol-01/NNN-标题.md`（兼容中文卷目录名与混合过渡，全书章号连续，搬迁旧章先确认）；**番外**独立存于 `chapters/extras/ENN-标题.md`（兼容 `chapters/番外/`、`正文/番外/`），在 `outline.md` 登记番外目录，不计入正文章号与卷摘要（若补出可复用前史硬事实则同步 `glossary.md` 并注明出处，脚本自动独立统计并纳入文风体检）；
   - 摘要按卷拆 `tracking/summaries/vol-01.md`；词典独立为 `glossary.md`；
   - 冷数据外迁：往卷章纲 → `archive/outlines-vol-01.md`；退场配角 → `archive/characters-retired.md`；已完结伏笔 → `tracking/archive/foreshadowing-done.md`；往卷时间线与旧秘密 → `tracking/archive/timeline-vol-01.md`。
 - **卷末复盘**（单卷完结、开新卷前必做）：

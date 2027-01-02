@@ -670,6 +670,47 @@ class TestNovelContextPack(unittest.TestCase):
             self.assertEqual(data_mc["mode"], "multi")
             self.assertEqual(set(data_mc["books"]), {"青灯录", "霜剑行"})
 
+    def test_extras_discovery_stats_and_prose_hygiene(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = Path(tmp)
+            ch_body = "霜风掠过屋檐，石阶上的残雪未化，他把旧剑横在膝头。" * 35
+            extra_body = (
+                "五年前太湖冻雨连绵，她握紧「青竹剑」「寒星匣」「铁令」「药瓶」「断穗」「旧账」。\n\n"
+                "“区区二流高阶也敢拦路？”黑衣人冷笑。\n\n"
+                + ("冷雨敲打青瓦，窗外灯影摇晃。" * 25)
+            )
+            write_files(book, {
+                "settings.md": (
+                    "# 设定\n- 篇幅档位：中篇\n"
+                    "- 标点约定：中文弯引号“”，全文统一。\n"
+                    "- 避雷 / 禁词（可选）：角色对话严禁“高阶”。\n"
+                ),
+                "characters.md": "# 人物\n",
+                "outline.md": "# 大纲\n",
+                "tracking/foreshadowing.md": "# 伏笔\n| 编号 | 伏笔 | 埋点章 | 计划回收章 | 重要度 | 状态 |\n|---|---|---|---|---|---|\n",
+                "tracking/progress.md": "# 进度\n- 当前章节：第 1 章（已定稿）\n",
+                "chapters/001-霜夜.md": f"# 第001章 霜夜\n\n{ch_body}\n",
+                "chapters/extras/E01-旧雨.md": f"# 番外一 旧雨\n\n{extra_body}\n",
+            })
+            code, data, err = run_cli(book)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(data["errors"], [])
+            # 番外不污染正文章数与正文字数
+            self.assertEqual(len(data["chapters"]), 1)
+            self.assertEqual(len(data["extras"]), 1)
+            self.assertEqual(data["extras"][0]["name"], "E01-旧雨.md")
+            self.assertGreater(data["extraTotalChars"], 300)
+            self.assertTrue(any("番外：1 篇" in i for i in data["infos"]))
+            # 番外内的标点冲突与对话禁词同样能被文风体检捕获
+            self.assertGreaterEqual(data["styleChecks"].get("cornerQuoteConflicts", 0), 5)
+            self.assertEqual(data["styleChecks"].get("bannedDialogueHits", {}).get("高阶"), 1)
+
+            # --list 也能汇总番外篇数与字数
+            code_l, data_l, err_l = run_cli(book, "--list")
+            self.assertEqual(code_l, 0, err_l)
+            self.assertEqual(data_l["books"][0]["extraCount"], 1)
+            self.assertEqual(data_l["books"][0]["extraTotalChars"], data["extraTotalChars"])
+
 
 if __name__ == "__main__":
     unittest.main()
