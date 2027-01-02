@@ -37,13 +37,29 @@ class TestHelpers(unittest.TestCase):
 # 设定
 - **篇幅档位**：**长篇**
 - 单章字数：3000–4000 字 <!-- 留作参考 -->
+- 避雷 / 禁词（可选）：禁用“灵气”
 - 空白字段：<!-- 注释不应匹配 -->
 - **当前章节**：第 12 章（草稿）
 """
         self.assertEqual(nc.extract_field(md, "篇幅档位"), "长篇")
         self.assertEqual(nc.extract_field(md, "单章字数"), "3000–4000 字")
+        self.assertEqual(nc.extract_field(md, "避雷 / 禁词"), "禁用“灵气”")
         self.assertIsNone(nc.extract_field(md, "空白字段"))
         self.assertEqual(nc.extract_field(md, "当前章节"), "第 12 章（草稿）")
+
+    def test_parse_style_rules_respects_whitelist_and_dialogue_scope(self):
+        settings = """
+# 设定
+- 标点约定：中文弯引号“”，全文统一。
+- 避雷 / 禁词（可选）：禁用修仙术语（如“灵气”“筑基”）；**角色对话中严禁直呼“初阶/高阶”**（仅保留“一流高手/宗师”等泛称）；主动控制“骤然/死死”频次。
+"""
+        rules = nc.parse_style_rules(settings)
+        self.assertEqual(rules["quote_style"], "curly")
+        self.assertEqual(rules["banned_global"], ["灵气", "筑基"])
+        self.assertEqual(rules["banned_dialogue"], ["初阶", "高阶"])
+        self.assertEqual(rules["controlled_words"], ["骤然", "死死"])
+        self.assertNotIn("一流高手", rules["banned_dialogue"])
+        self.assertNotIn("宗师", rules["banned_dialogue"])
 
     def test_parse_target_chapter_ranges_and_volumes(self):
         cases = [
@@ -492,6 +508,167 @@ class TestNovelContextPack(unittest.TestCase):
             self.assertEqual(proc_txt.returncode, 0, proc_txt.stderr)
             self.assertIn("第 12 章写作上下文包", proc_txt.stdout)
             self.assertIn("打包统计：", proc_txt.stdout)
+
+    def test_prose_hygiene_and_overlong_chapter_warnings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = Path(tmp)
+            # 构造触发格式泄漏、弯引号混用「」、感叹号过密、破第四壁、对话禁词、控频词与超长章的样本
+            bad_body = (
+                "他握紧「青锋剑」看向「寒星匣」，又摸出「白狼符」「铁令」「药瓶」「欠条」。\n\n"
+                "这一段竟然有 **加粗泄漏** 还有破第四壁的牵挂了整整一卷的旧约。\n\n"
+                "“你区区二流高阶也敢挡路？！”老者骤然暴喝，死死盯着他！\n\n"
+                + ("风雪骤然狂卷！死死压住城头！刀光如雷！！\n\n" * 18)
+                + ("石阶冰冷，城外荒野寂静无声，他缓缓收起长剑望向远处山梁。" * 80)
+            )
+            write_files(book, {
+                "settings.md": (
+                    "# 设定\n"
+                    "- 篇幅档位：短篇\n"
+                    "- 单章字数：1000–1200 字\n"
+                    "- 标点约定：中文弯引号“”，全文统一。\n"
+                    "- 避雷 / 禁词（可选）：禁用“灵气”；角色对话严禁“高阶”（仅保留“一流高手”）；控制“骤然/死死”频次。\n"
+                ),
+                "outline.md": "# 大纲\n",
+                "chapters/001-试剑.md": f"# 第001章 试剑\n\n{bad_body}\n",
+                "chapters/002-收锋.md": "# 第002章 收锋\n\n" + ("雪停了，巷口茶摊重新支起炉子，热气顺着屋檐慢慢散开。" * 45) + "\n",
+            })
+            code, data, err = run_cli(book)
+            # 文风警告均不阻断（退出码 0，errors 为空）
+            self.assertEqual(code, 0, err)
+            self.assertEqual(data["errors"], [])
+            sc = data["styleChecks"]
+            self.assertEqual(sc.get("formatLeaks"), 1)
+            self.assertGreaterEqual(sc.get("cornerQuoteConflicts", 0), 5)
+            self.assertEqual(sc.get("denseExclamationChapters"), 1)
+            self.assertEqual(sc.get("metaLeaks"), 1)
+            self.assertEqual(sc.get("bannedDialogueHits", {}).get("高阶"), 1)
+            self.assertIn("骤然", sc.get("controlledWordBursts", {}))
+            self.assertTrue(any("单章明显超长" in w and "001-试剑.md" in w for w in data["warnings"]))
+
+    def test_context_pack_bullet_outline_prior_chapters_and_compound_glossary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = Path(tmp)
+            # 超长设定确保优先保留文风锚点与战力表而非盲目截断尾部
+            long_world = "北方地理与历史沿革介绍。" * 350
+            settings_md = (
+                "# 设定\n\n## 立项卡\n- 篇幅档位：长篇\n\n"
+                "## 文风锚点\n- 标杆样段：雪落无声，炉火将熄。\n\n"
+                f"## 世界观与规则\n{long_world}\n\n"
+                "## 战力 / 强度对照\n| 角色 | 等级 |\n|---|---|\n| 林墨 | 一流 |\n"
+            )
+            outline_md = (
+                "# 大纲\n\n## 全书主线\n" + ("主线铺陈说明。" * 450) + "\n\n"
+                "## 第五卷章纲\n"
+                "- **第 104 章《旧约》**：林墨与苏青夜探城北。\n"
+                "- **第 105 章《暗匣》**：林墨持寒星匣与沈梧夜见徐定邦。\n"
+                "- **第 106 章《破晓》**：大朝会摊牌。\n"
+            )
+            glossary_md = (
+                "# 词典\n\n| 名词/事实 | 类别 | 首现章 | 读者已知 | 完整真相 | 计划揭示 |\n"
+                "|---|---|---|---|---|---|\n"
+                "| 玄铁兵符 / 寒星匣 | 物品 | 第1章 | 残符 | 开匣凭证 | 第120章 |\n"
+                + "\n".join(f"| 杂项{i} | 杂项 | 第1章 | 无 | 无 | 第200章 |" for i in range(25))
+            )
+            chars_md = (
+                "# 人物\n\n## 林墨 · 驿使\n- 简介：主角\n\n"
+                "## 「冷面」徐定邦 · 老都督\n- 简介：羽林卫都督\n\n"
+                + "\n\n".join(f"## 路人{i} · 配角\n- 简介：{'无关背景说明。' * 20}" for i in range(20))
+            )
+            tl_md = (
+                "# 时间线\n\n## 主时间线\n" + "\n".join(f"- Day{i} 事件" for i in range(1, 40)) + "\n\n"
+                "## 世界状态\n"
+                "- 第11章：老鸦坡青石桩已被砸碎深埋\n"
+                + "\n".join(f"- 第{i}章：日常巡防状态稳定无异变" for i in range(20, 45)) + "\n"
+            )
+            write_files(book, {
+                "settings.md": settings_md,
+                "outline.md": outline_md,
+                "glossary.md": glossary_md,
+                "characters.md": chars_md,
+                "tracking/timeline.md": tl_md,
+                "tracking/progress.md": "# 进度\n- 当前章节：第106章（已定稿）\n",
+                "chapters/104-旧约.md": "# 第104章 旧约\n\n林墨连夜赶路抵达城下。\n",
+                "chapters/105-暗匣.md": "# 第105章 暗匣\n\n本章未来内容不应在写105时泄露。\n",
+                "chapters/106-破晓.md": "# 第106章 破晓\n\n大结局未来内容绝不应混入105上下文。\n",
+            })
+            proc = subprocess.run(
+                [sys.executable, str(CTX_SCRIPT), str(book), "--chapter", "105", "--json"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            payload = json.loads(proc.stdout)
+            sec_map = {s["title"]: s["content"] for s in payload["sections"]}
+
+            # 1. 列表式章纲生效
+            self.assertIn("第 105 章《暗匣》", sec_map["大纲与目标章纲"])
+            # 2. 目标章纲自动匹配角色（含带绰号「冷面」徐定邦）
+            self.assertIn("徐定邦", sec_map["出场 / 活跃人物卡"])
+            # 3. 复合词条「玄铁兵符 / 寒星匣」凭子词「寒星匣」正确命中
+            self.assertIn("寒星匣", sec_map["相关设定词典"])
+            # 4. --chapter 105 只衔接 <105 的章，不泄露 105/106 未来正文
+            self.assertIn("104-旧约.md", sec_map["最近章节衔接"])
+            self.assertNotIn("106-破晓.md", sec_map["最近章节衔接"])
+            # 5. 超长设定优先保留文风锚点与战力对照
+            self.assertIn("雪落无声", sec_map["设定与文风锚点"])
+            self.assertIn("战力 / 强度对照", sec_map["设定与文风锚点"])
+            # 6. 不可逆世界状态（已砸碎的青石桩）不被挤出窗口
+            self.assertIn("青石桩已被砸碎深埋", sec_map["时间线 / 知情人 / 世界状态"])
+
+    def test_workspace_discovery_single_root_and_multi_book(self):
+        # 1. 单书项目：当前目录即书目录（含 AGENTS.md/README.md 脚手架不误判正文）
+        with tempfile.TemporaryDirectory() as tmp1:
+            root = Path(tmp1)
+            story = "暮色漫过旧城墙，他把信封压在油灯底座下，转身推开了门。" * 25
+            write_files(root, {
+                "README.md": "# 我的单书仓库\n",
+                "AGENTS.md": "# 助手说明\n",
+                "settings.md": "# 设定\n- 篇幅档位：短篇\n",
+                "outline.md": "# 大纲\n",
+                "tracking/progress.md": "# 进度\n- 当前章节：第 1 章（草稿）\n- 下一步：润色结尾\n",
+                "正文.md": f"# 暮城\n\n{story}\n",
+            })
+            code_l, data_l, err_l = run_cli(root, "--list")
+            self.assertEqual(code_l, 0, err_l)
+            self.assertEqual(data_l["mode"], "single")
+            self.assertEqual(len(data_l["books"]), 1)
+            self.assertEqual(data_l["books"][0]["path"], ".")
+            self.assertTrue(data_l["books"][0]["isDraft"])
+            self.assertEqual(data_l["books"][0]["nextStep"], "润色结尾")
+
+            # 直接对单书根目录运行体检应通过且不把 AGENTS.md 认作正文
+            code_c, data_c, err_c = run_cli(root)
+            self.assertEqual(code_c, 0, err_c)
+            self.assertEqual(data_c["errors"], [])
+            self.assertEqual(data_c["chapters"][0]["name"], "正文.md")
+
+        # 2. 多书项目：一个工作区管理多部小说
+        with tempfile.TemporaryDirectory() as tmp2:
+            ws = Path(tmp2)
+            body = "秋风拂过石桥，岸边柳影摇晃。" * 30
+            write_files(ws, {
+                "README.md": "# 多书工作区\n",
+                "青灯录/settings.md": "# 设定\n- 篇幅档位：中篇\n",
+                "青灯录/tracking/progress.md": "# 进度\n- 当前章节：第 1 章（已定稿）\n- 下一步：开写第 2 章\n",
+                "青灯录/chapters/001-起风.md": f"# 第001章 起风\n\n{body}\n",
+                "霜剑行/settings.md": "# 设定\n- 篇幅档位：长篇\n",
+                "霜剑行/tracking/progress.md": "# 进度\n- 当前章节：第 2 章（草稿）\n- 下一步：确认第 2 章定稿\n",
+                "霜剑行/chapters/001-雪夜.md": f"# 第001章 雪夜\n\n{body}\n",
+                "霜剑行/chapters/002-断桥.md": f"# 第002章 断桥\n\n{body}\n",
+                "notes/README.md": "# 杂项笔记，不应识别为小说\n",
+            })
+            code_ml, data_ml, err_ml = run_cli(ws, "--list")
+            self.assertEqual(code_ml, 0, err_ml)
+            self.assertEqual(data_ml["mode"], "multi")
+            by_path = {b["path"]: b for b in data_ml["books"]}
+            self.assertEqual(set(by_path.keys()), {"青灯录", "霜剑行"})
+            self.assertFalse(by_path["青灯录"]["isDraft"])
+            self.assertTrue(by_path["霜剑行"]["isDraft"])
+
+            # 直接对多书根目录运行体检（无 --list）应返回退出码 2 并提示可选书目录
+            code_mc, data_mc, _ = run_cli(ws)
+            self.assertEqual(code_mc, 2)
+            self.assertEqual(data_mc["mode"], "multi")
+            self.assertEqual(set(data_mc["books"]), {"青灯录", "霜剑行"})
 
 
 if __name__ == "__main__":

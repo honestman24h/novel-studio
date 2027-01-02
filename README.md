@@ -33,24 +33,30 @@ novel-studio/
 
 将本仓库放到技能目录（如 `~/.agents/skills/novel-studio`、`<项目>/.agents/skills/novel-studio` 或 `~/.pi/agent/skills/novel-studio`），直接对助手说「开新书」「写第 N 章」「续写」「润色」「改设定」「审稿 / 查伏笔」即可。详细工作流与规则见 [SKILL.md](SKILL.md)。
 
+支持**一项目一书**（当前目录即书目录，直接放 `settings.md`、`chapters/` 等）与**一项目多书**（按 `<书名>/` 分目录各管一部），任意新会话均可自动发现书目录并从 `tracking/progress.md` 无缝恢复断点。
+
 ## Python 辅助脚本（只读，零依赖）
 
-兼容英文默认命名、中文旧名（`设定.md`、`追踪/`、`正文/`）、短篇单正文文件、按卷章节子目录（`chapters/vol-01/*.md` 及混合布局）、独立 `glossary.md` 与分卷 `tracking/summaries/*.md`。可用 `python3` / `python` / `uv run --no-project` 运行：
+兼容英文默认命名、中文旧名（`设定.md`、`追踪/`、`正文/`）、单书根目录、多书子目录、短篇单正文文件、按卷章节子目录（`chapters/vol-01/*.md` 及混合布局）、独立 `glossary.md` 与分卷 `tracking/summaries/*.md`。可用 `python3` / `python` / `uv run --no-project` 运行：
 
 ```sh
-# 项目体检（退出码：0 无错误 / 1 有错误 / 2 参数错误）
-python3 scripts/novel_check.py <书目录> [--tier short|medium|long] [--json]
+# 发现工作区内的单书 / 多书目录与断点进度（默认检查当前目录 .）
+python3 scripts/novel_check.py [项目目录] --list [--json]
+
+# 项目体检（退出码：0 无错误 / 1 有错误 / 2 参数或目录问题）
+python3 scripts/novel_check.py [书目录] [--tier short|medium|long] [--json]
 
 # 长篇上下文按需打包（50 章+档案偏胖时使用）
-python3 scripts/novel_context.py <书目录> [--chapter N] [--chars 人物1,人物2] [--keywords 词1,词2] [--budget 15000]
+python3 scripts/novel_context.py [书目录] [--chapter N] [--chars 人物1,人物2] [--keywords 词1,词2] [--budget 15000]
 ```
 
 `novel_check.py` 检查项：
-- 纯正文汉字数、分卷汇总与异常短章（自动跳过楔子/序章/番外）
+- 纯正文汉字数、分卷汇总、异常短章与明显超长章（自动跳过楔子/序章/番外）
 - 按档位核对必备档案、跨卷章节重号与断号
 - 伏笔字段完整性与逾期（支持范围/卷号，**主线逾期报错**）及词典「计划揭示」逾期
 - 长篇摘要覆盖率（兼容分卷，宽容当前草稿章）与进度同步
 - 活跃档案与分卷温和提醒（进入第 2 卷未分卷、平铺超 40 章或活跃档案超 ~1.2 万字时提示拆分）
+- 正文格式与文风漂移体检（装饰符/注释泄漏、标点约定混用、感叹号/咆哮标点过密、破第四壁元词、`settings.md` 禁词/对话禁词/控频词超频）
 
 ### 运行测试
 

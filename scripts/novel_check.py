@@ -6,8 +6,9 @@
 """novel_check.py — 通用中文小说项目体检（仅标准库，Python >= 3.8）
 
 用法：
-    python3 novel_check.py <书目录> [--tier short|medium|long] [--json]
-    uv run --no-project novel_check.py <书目录> [--tier short|medium|long] [--json]
+    python3 novel_check.py [书目录] [--tier short|medium|long] [--json]
+    python3 novel_check.py [项目目录] --list [--json]
+    uv run --no-project novel_check.py [书目录] [--tier short|medium|long] [--json]
 
 退出码：0 = 无错误（可能有警告）；1 = 有错误；2 = 参数/目录问题
 """
@@ -39,7 +40,18 @@ ARCHIVE_PATHS = {
 KNOWN_ARCHIVE_NAMES = {
     "settings.md", "设定.md", "characters.md", "人物.md",
     "outline.md", "大纲.md", "glossary.md", "词典.md", "设定词典.md",
-    "ideas.md", "灵感.md", "archive.md", "档案.md", "readme.md", "license.md",
+    "ideas.md", "灵感.md", "archive.md", "档案.md",
+    "readme.md", "license.md", "agents.md", "claude.md", "changelog.md", "contributing.md",
+}
+BOOK_MARKER_FILES = (
+    "settings.md", "设定.md", "outline.md", "大纲.md",
+    "archive.md", "档案.md", "characters.md", "人物.md",
+)
+BOOK_MARKER_DIRS = ("chapters", "正文", "tracking", "追踪")
+IGNORED_WORKSPACE_SUBDIRS = {
+    ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__",
+    "archive", "backup", "drafts", "extras", "scripts", "templates", "references", "tests",
+    "归档", "备份", "草稿", "番外",
 }
 SINGLE_STORY_PREFERRED = {
     "story.md", "正文.md", "novel.md", "manuscript.md", "text.md", "draft.md",
@@ -92,7 +104,7 @@ def clean_md_inline(s: str) -> str:
 
 
 def extract_field(text: str, field_name: str):
-    """从 Markdown 列表/键值行中提取指定字段值，忽略注释和加粗标记。"""
+    """从 Markdown 列表/键值行中提取指定字段值，忽略注释、加粗与括号标注（如「（可选）」）。"""
     if not text:
         return None
     for raw in strip_comments(text).splitlines():
@@ -100,7 +112,10 @@ def extract_field(text: str, field_name: str):
         if not line:
             continue
         cleaned = clean_md_inline(line)
-        m = re.match(rf"^{re.escape(field_name)}\s*[：:]\s*(.*)$", cleaned)
+        m = re.match(
+            rf"^{re.escape(field_name)}(?:\s*[（(][^）)\n]{{1,12}}[）)])?\s*[：:]\s*(.*)$",
+            cleaned,
+        )
         if m:
             val = m.group(1).strip()
             if val:
@@ -273,6 +288,65 @@ def find_chapters(book: Path):
     return []
 
 
+def is_book_dir(d: Path) -> bool:
+    """判断目录本身是否为小说书目录（兼容单书根目录与子目录，避免把 README/AGENTS 误判为书）。"""
+    if not d.is_dir():
+        return False
+    if any((d / name).is_file() for name in BOOK_MARKER_FILES):
+        return True
+    if any((d / sub).is_dir() for sub in BOOK_MARKER_DIRS):
+        return True
+    return False
+
+
+def discover_books(root: Path):
+    """发现工作区下的小说书目录：支持单书根目录（返回 [root]）与多书子目录（扫描一层）。"""
+    if is_book_dir(root):
+        return [root]
+    found = []
+    if root.is_dir():
+        for child in sorted(root.iterdir()):
+            if not child.is_dir():
+                continue
+            if child.name.startswith(".") or child.name.lower() in IGNORED_WORKSPACE_SUBDIRS:
+                continue
+            if is_book_dir(child):
+                found.append(child)
+    return found
+
+
+def summarize_book_status(book: Path, root: Path):
+    """提取单部小说的断点恢复摘要，供 --list 快速展示。"""
+    chapters = find_chapters(book)
+    total = sum(count_chars(read_text(c["path"]) or "", exclude_headings=True) for c in chapters)
+    tier, _ = detect_tier(book, total, None)
+    _, prog = read_first(book, *ARCHIVE_PATHS["progress"])
+    ch_field = extract_field(prog, "当前章节") if prog else None
+    cur_vol = extract_field(prog, "当前卷") if prog else None
+    next_step = extract_field(prog, "下一步") if prog else None
+    draft_pending = extract_field(prog, "草稿待落盘变更") if prog else None
+    updated = extract_field(prog, "最近更新") if prog else None
+    rel = "." if book.resolve() == root.resolve() else book.relative_to(root).as_posix()
+    latest_ch = max((c["num"] for c in chapters), default=0)
+    is_draft = bool(ch_field and re.search(r"草稿", ch_field))
+    return {
+        "name": book.name,
+        "path": rel,
+        "absPath": str(book),
+        "tier": tier,
+        "tierName": TIER_NAMES[tier],
+        "chapterCount": len(chapters),
+        "latestChapter": latest_ch,
+        "totalChars": total,
+        "currentChapter": ch_field,
+        "currentVolume": cur_vol,
+        "isDraft": is_draft,
+        "hasPendingDraft": bool(draft_pending and draft_pending not in ("无", "无。", "暂无", "-")),
+        "nextStep": next_step,
+        "updatedAt": updated,
+    }
+
+
 def detect_tier(book: Path, total: int, flag):
     if flag:
         return flag, "命令行指定"
@@ -289,8 +363,8 @@ def detect_tier(book: Path, total: int, flag):
     return tier, f"按累计字数推断（{total} 字）"
 
 
-def detect_target_chapter_chars(book: Path):
-    """从 settings.md 读取目标单章字数下限（如 3000-4000 返回 3000）。"""
+def detect_target_chapter_range(book: Path):
+    """从 settings.md 读取目标单章字数区间 (min_chars, max_chars)。"""
     def parse_num(num_s: str, unit: str) -> int:
         v = float(num_s)
         return int(v * 10000) if unit == "万" else int(v * 1000) if unit == "千" else int(v)
@@ -306,16 +380,233 @@ def detect_target_chapter_chars(book: Path):
             val = m_inline.group(1) if m_inline else None
         if not val:
             continue
+        # 仅解析主句（忽略括号内的开篇例外说明，如「开篇前三章约3000起」）
+        main_val = re.sub(r"[（(][^）)]*[）)]", "", val)
         valid = [
             n for n in (
                 parse_num(num_s, unit)
-                for num_s, unit in re.findall(r"(\d+(?:\.\d+)?)\s*([万千])?", val)
+                for num_s, unit in re.findall(r"(\d+(?:\.\d+)?)\s*([万千])?", main_val)
             )
             if n >= 200
         ]
+        if not valid:
+            valid = [
+                n for n in (
+                    parse_num(num_s, unit)
+                    for num_s, unit in re.findall(r"(\d+(?:\.\d+)?)\s*([万千])?", val)
+                )
+                if n >= 200
+            ]
         if valid:
-            return min(valid)
-    return None
+            return min(valid), max(valid)
+    return None, None
+
+
+def detect_target_chapter_chars(book: Path):
+    """从 settings.md 读取目标单章字数下限（如 3000-4000 返回 3000）。"""
+    return detect_target_chapter_range(book)[0]
+
+
+META_LEAK_RE = re.compile(
+    r"(?:整整一卷|这一卷|本卷|上一章|下一章|前几章|后几章|伏笔|人设崩|立人设|主线剧情|高光时刻|闭环|穿帮)"
+)
+AI_CLICHE_RE = re.compile(
+    r"(?:与此同时|值得一提的是|这一刻[他她它][^。！？\n]{0,8}终于明白|空气仿佛凝固)"
+)
+CORNER_TAG_RE = re.compile(r"「[^」\n]{1,24}」")
+MD_BOLD_RE = re.compile(r"\*\*[^*\n]{1,40}\*\*")
+MD_HR_RE = re.compile(r"^\s*(?:-{3,}|={3,}|\*{3,})\s*$", re.M)
+DIALOGUE_RE = re.compile(r"“([^”\n]+)”|「([^」\n]+)」")
+
+
+def parse_style_rules(settings_text: str):
+    """从 settings.md 解析标点约定与避雷/禁词规则（忽略「仅保留/允许」等例外括号）。"""
+    rules = {
+        "quote_style": None,
+        "banned_global": [],
+        "banned_dialogue": [],
+        "controlled_words": [],
+    }
+    if not settings_text:
+        return rules
+
+    punct = extract_field(settings_text, "标点约定") or ""
+    if ("“”" in punct or "弯引号" in punct) and "「」" not in punct and "直角" not in punct:
+        rules["quote_style"] = "curly"
+    elif ("「」" in punct or "直角" in punct) and "“”" not in punct and "弯引号" not in punct:
+        rules["quote_style"] = "corner"
+
+    ban_raw = (
+        extract_field(settings_text, "避雷 / 禁词")
+        or extract_field(settings_text, "避雷/禁词")
+        or extract_field(settings_text, "禁词")
+        or ""
+    )
+    if not ban_raw:
+        return rules
+
+    for clause in re.split(r"[；;。]", ban_raw):
+        c = clause.strip()
+        if not c:
+            continue
+        # 剔除「（仅保留…）」「（除…外）」等白名单说明括号，保留「（如“灵气”…）」示例
+        c_clean = re.sub(r"[（(]\s*(?:仅保留|只保留|保留|允许|可用|除[^）)]*外)[^）)]*[）)]", "", c)
+        quoted = re.findall(r"“([^”]+)”|「([^」]+)」|`([^`]+)`", c_clean)
+        tokens = []
+        for grp in quoted:
+            raw_tok = next((x for x in grp if x), "")
+            for part in re.split(r"[/／、,，\s]+", raw_tok.strip()):
+                tok = part.strip()
+                if tok and len(tok) <= 8:
+                    tokens.append(tok)
+        if not tokens:
+            continue
+        if re.search(r"禁用|严禁|忌用|不得|勿用|禁词", c_clean):
+            target = rules["banned_dialogue"] if "对话" in c_clean else rules["banned_global"]
+            for t in tokens:
+                if t not in target:
+                    target.append(t)
+        elif re.search(r"控制|少用|减少", c_clean):
+            for t in tokens:
+                if t not in rules["controlled_words"]:
+                    rules["controlled_words"].append(t)
+    return rules
+
+
+def check_prose_hygiene(chapters, settings_text: str):
+    """正文格式与文风漂移体检（只产出汇总型温和警告，不阻断退出码）。"""
+    warnings = []
+    summary = {}
+    if not chapters:
+        return warnings, summary
+
+    rules = parse_style_rules(settings_text)
+    md_leak_hits = []
+    corner_hits = []
+    exclam_hits = []
+    meta_hits = []
+    cliche_total = 0
+    cliche_chaps = []
+    ban_global_hits = {}
+    ban_dialogue_hits = {}
+    ctrl_burst_hits = {}
+
+    for c in chapters:
+        raw = read_text(c["path"]) or ""
+        disp = f"{c['vol']}/{c['name']}" if c.get("vol") else c["name"]
+        body_no_head = strip_headings(raw)
+        n_chars = count_chars(raw, exclude_headings=True)
+
+        # 1. Markdown 装饰符 / 注释泄漏
+        leaks = []
+        if "<!--" in body_no_head:
+            leaks.append("HTML注释")
+        if MD_BOLD_RE.search(body_no_head):
+            leaks.append("**加粗**")
+        if MD_HR_RE.search(body_no_head):
+            leaks.append("分隔线")
+        if leaks:
+            md_leak_hits.append((disp, "+".join(leaks)))
+
+        body = strip_comments(body_no_head)
+
+        # 2. 标点约定一致性（弯引号项目混用「」贴标签）
+        if rules["quote_style"] == "curly":
+            n_corner = len(CORNER_TAG_RE.findall(body))
+            if n_corner >= 3:
+                corner_hits.append((n_corner, disp))
+
+        # 3. 感叹号密度与咆哮标点
+        if n_chars >= 800:
+            n_ex = body.count("！") + body.count("!")
+            density = n_ex * 1000.0 / n_chars
+            n_roar = body.count("！！") + body.count("？！") + body.count("!?") + body.count("!!")
+            if density >= 15.0 or n_roar >= 5:
+                exclam_hits.append((density, n_ex, n_roar, disp))
+
+        # 4. 破第四壁元叙事词
+        m_meta = META_LEAK_RE.findall(body)
+        if m_meta:
+            meta_hits.append((disp, "、".join(dict.fromkeys(m_meta))))
+
+        # 5. 高频 AI 模板句
+        m_cli = AI_CLICHE_RE.findall(body)
+        if m_cli:
+            cliche_total += len(m_cli)
+            cliche_chaps.append((len(m_cli), disp))
+
+        # 6. settings.md 显式禁词与控频词
+        for tok in rules["banned_global"]:
+            cnt = body.count(tok)
+            if cnt:
+                ban_global_hits.setdefault(tok, []).append((cnt, disp))
+
+        if rules["banned_dialogue"]:
+            dialogues = [g1 or g2 for g1, g2 in DIALOGUE_RE.findall(body)]
+            if dialogues:
+                joined_d = "\n".join(dialogues)
+                for tok in rules["banned_dialogue"]:
+                    cnt = joined_d.count(tok)
+                    if cnt:
+                        ban_dialogue_hits.setdefault(tok, []).append((cnt, disp))
+
+        if rules["controlled_words"] and n_chars >= 800:
+            for tok in rules["controlled_words"]:
+                cnt = body.count(tok)
+                if cnt >= 6 or (cnt >= 3 and (cnt * 1000.0 / n_chars) >= 3.0):
+                    ctrl_burst_hits.setdefault(tok, []).append((cnt, disp))
+
+    if md_leak_hits:
+        top = "、".join(f"{d}({k})" for d, k in md_leak_hits[:5])
+        warnings.append(f"正文格式泄漏（{len(md_leak_hits)} 章含装饰符/注释）：{top}")
+        summary["formatLeaks"] = len(md_leak_hits)
+
+    if corner_hits:
+        total_c = sum(n for n, _ in corner_hits)
+        if total_c >= 5:
+            corner_hits.sort(reverse=True)
+            top = "、".join(f"{d}({n}处)" for n, d in corner_hits[:5])
+            warnings.append(
+                f"标点与 settings.md 弯引号约定冲突：共 {len(corner_hits)} 章出现 {total_c} 处「」直角引号（最多：{top}）"
+            )
+            summary["cornerQuoteConflicts"] = total_c
+
+    if exclam_hits:
+        exclam_hits.sort(reverse=True)
+        top = "、".join(f"{d}({n}个/{dens:.1f}‰)" for dens, n, _, d in exclam_hits[:5])
+        warnings.append(f"情绪标点偏密（{len(exclam_hits)} 章感叹号≥15‰或密集！！/？！）：{top}")
+        summary["denseExclamationChapters"] = len(exclam_hits)
+
+    if meta_hits:
+        top = "、".join(f"{d}[{w}]" for d, w in meta_hits[:5])
+        warnings.append(f"疑似破第四壁元叙事词（{len(meta_hits)} 章）：{top}")
+        summary["metaLeaks"] = len(meta_hits)
+
+    if cliche_total >= 3 or any(n >= 2 for n, _ in cliche_chaps):
+        cliche_chaps.sort(reverse=True)
+        top = "、".join(f"{d}({n}处)" for n, d in cliche_chaps[:5])
+        warnings.append(f"AI 模板转折/升华套话偏多（共 {cliche_total} 处）：{top}")
+        summary["aiCliches"] = cliche_total
+
+    if ban_global_hits:
+        parts = [f"「{t}」({sum(n for n, _ in hs)}处/{hs[0][1]})" for t, hs in list(ban_global_hits.items())[:5]]
+        warnings.append("命中 settings.md 禁用词：" + "、".join(parts))
+        summary["bannedGlobalHits"] = {t: sum(n for n, _ in hs) for t, hs in ban_global_hits.items()}
+
+    if ban_dialogue_hits:
+        parts = [f"「{t}」({sum(n for n, _ in hs)}处/{hs[0][1]})" for t, hs in list(ban_dialogue_hits.items())[:5]]
+        warnings.append("角色对话命中 settings.md 禁用标签：" + "、".join(parts))
+        summary["bannedDialogueHits"] = {t: sum(n for n, _ in hs) for t, hs in ban_dialogue_hits.items()}
+
+    if ctrl_burst_hits:
+        parts = []
+        for t, hs in list(ctrl_burst_hits.items())[:5]:
+            hs_sorted = sorted(hs, reverse=True)
+            parts.append(f"「{t}」({len(hs)}章超频，最高{hs_sorted[0][1]} {hs_sorted[0][0]}次)")
+        warnings.append("settings.md 控频词单章聚集：" + "、".join(parts))
+        summary["controlledWordBursts"] = {t: len(hs) for t, hs in ctrl_burst_hits.items()}
+
+    return warnings, summary
 
 
 def check_archive_bloat(book: Path, chapters=None, current_vol=None):
@@ -387,8 +678,9 @@ def main():
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description="通用中文小说项目体检（只报告，不改文件）")
-    ap.add_argument("book", nargs="?", default=".", help="书目录")
+    ap.add_argument("book", nargs="?", default=".", help="书目录（或配合 --list 指定多书工作区）")
     ap.add_argument("--tier", choices=["short", "medium", "long"], help="篇幅档位（默认自动检测）")
+    ap.add_argument("--list", action="store_true", help="扫描并列出工作区下的小说目录与断点恢复进度")
     ap.add_argument("--json", action="store_true", help="输出 JSON")
     args = ap.parse_args()
 
@@ -396,6 +688,39 @@ def main():
     if not book.is_dir():
         print(f"目录不存在：{book}", file=sys.stderr)
         sys.exit(2)
+
+    if args.list:
+        books = discover_books(book)
+        mode = "single" if (len(books) == 1 and books[0].resolve() == book) else ("multi" if books else "empty")
+        items = [summarize_book_status(b, book) for b in books]
+        if args.json:
+            print(json.dumps({"root": str(book), "mode": mode, "books": items}, ensure_ascii=False, indent=2))
+        else:
+            print(f"== 小说工作区扫描：{book}（{mode} / {len(items)} 部）==")
+            if not items:
+                print("  未发现小说目录（当前目录无设定/大纲/章节档案，一层子目录亦未命中）")
+            for it in items:
+                status = it["currentChapter"] or f"第{it['latestChapter']}章"
+                draft_tag = " [草稿待收口]" if it["isDraft"] or it["hasPendingDraft"] else ""
+                print(
+                    f"  - {it['path']}  [{it['tierName']}]  {it['chapterCount']}章 / {it['totalChars']}字"
+                    f"  进度：{status}{draft_tag}"
+                )
+                if it["nextStep"]:
+                    print(f"      下一步：{it['nextStep']}")
+        sys.exit(0)
+
+    # 若指定目录本身不是书目录，但一层子目录存在小说目录，提示多书工作区用法而非误报缺档
+    if not is_book_dir(book):
+        sub_books = discover_books(book)
+        if sub_books:
+            rels = [b.relative_to(book).as_posix() for b in sub_books]
+            msg = f"检测到多书工作区（共 {len(rels)} 部：{'、'.join(rels)}），请指定具体书目录或加 --list 查看各书进度"
+            if args.json:
+                print(json.dumps({"root": str(book), "mode": "multi", "books": rels, "error": msg}, ensure_ascii=False, indent=2))
+            else:
+                print(msg, file=sys.stderr)
+            sys.exit(2)
 
     errors, warnings, infos = [], [], []
     chapters = find_chapters(book)
@@ -407,9 +732,10 @@ def main():
         stats.append({**c, "chars": n})
     max_num = max((c["num"] for c in chapters), default=0)
     tier, tier_source = detect_tier(book, total, args.tier)
-    target_ch_chars = detect_target_chapter_chars(book)
+    target_ch_chars, target_ch_max = detect_target_chapter_range(book)
+    _, settings_text = read_first(book, *ARCHIVE_PATHS["settings_any"])
 
-    # 1. 字数统计与异常短章
+    # 1. 字数统计与异常短章/过长章
     infos.append(f"档位：{TIER_NAMES[tier]}（{tier_source}）")
     is_single = len(chapters) == 1 and chapters[0].get("single_file")
     if is_single:
@@ -426,8 +752,14 @@ def main():
             infos.append("分卷：" + "、".join(f"{k}（{cnt} 章 / {chars} 字）" for k, (cnt, chars) in vol_stats.items()))
         lens = [c["chars"] for c in stats]
         avg = round(total / len(stats))
-        target_hint = f"（目标单章下限 {target_ch_chars}）" if target_ch_chars else ""
+        if target_ch_chars and target_ch_max and target_ch_max > target_ch_chars:
+            target_hint = f"（目标单章 {target_ch_chars}–{target_ch_max}）"
+        elif target_ch_chars:
+            target_hint = f"（目标单章下限 {target_ch_chars}）"
+        else:
+            target_hint = ""
         infos.append(f"单章字数：最短 {min(lens)} / 最长 {max(lens)} / 平均 {avg}{target_hint}")
+        overlong_hits = []
         for c in stats:
             if SPECIAL_CHAPTER_RE.search(c["name"]) or c["num"] == 0:
                 continue
@@ -437,8 +769,16 @@ def main():
                     warnings.append(
                         f"「{disp}」仅 {c['chars']} 字，不足目标单章字数（{target_ch_chars}）一半，疑似未写完或偏短"
                     )
+                elif target_ch_max and c["chars"] > max(target_ch_max * 1.8, target_ch_chars * 2.2):
+                    overlong_hits.append((c["chars"], disp))
             elif len(stats) >= 2 and c["chars"] < avg * 0.5:
                 warnings.append(f"「{disp}」仅 {c['chars']} 字，不足平均一半，疑似未写完或水章")
+        if overlong_hits:
+            overlong_hits.sort(reverse=True)
+            top = "、".join(f"{d}({n}字)" for n, d in overlong_hits[:5])
+            warnings.append(
+                f"单章明显超长（{len(overlong_hits)} 章超目标上限 {target_ch_max} 的 1.8 倍，疑似注水或可拆章）：{top}"
+            )
     elif not stats:
         warnings.append("未找到章节或正文文件（chapters/ 或 正文/ 下的 NNN-*.md / 第NNN章*.md，支持按卷子目录）")
 
@@ -596,6 +936,10 @@ def main():
     current_vol = parse_volume_number(extract_field(prog, "当前卷")) if prog else None
     warnings.extend(check_archive_bloat(book, chapters=chapters, current_vol=current_vol))
 
+    # 9. 正文格式与文风漂移体检（温和警告，不阻断退出码）
+    style_warnings, style_summary = check_prose_hygiene(chapters, settings_text)
+    warnings.extend(style_warnings)
+
     # 输出
     if args.json:
         print(json.dumps({
@@ -603,11 +947,13 @@ def main():
             "tier": tier,
             "totalChars": total,
             "targetChapterChars": target_ch_chars,
+            "targetChapterMaxChars": target_ch_max,
             "isDraft": is_draft,
             "chapters": [
                 {"rel": c["rel"], "vol": c.get("vol"), "num": c["num"], "name": c["name"], "chars": c["chars"]}
                 for c in stats
             ],
+            "styleChecks": style_summary,
             "errors": errors,
             "warnings": warnings,
             "infos": infos,

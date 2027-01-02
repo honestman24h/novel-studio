@@ -82,8 +82,54 @@ def format_table(header, rows) -> str:
     return "\n".join(lines)
 
 
+def extract_settings_slice(settings_text: str, max_chars: int = 3500) -> str:
+    """保留设定要点，超长时优先保留立项卡、文风锚点（标杆样段）与战力/强度对照，避免文风和上限被裁掉。"""
+    clean = nc.strip_comments(settings_text or "").strip()
+    if not clean or nc.count_chars(clean) <= max_chars:
+        return clean
+    sections = parse_h2_sections(clean)
+    if not sections:
+        return trim_head(clean, max_chars)
+
+    def priority(title: str) -> int:
+        if any(k in title for k in ("文风", "锚点", "标杆")):
+            return 0
+        if any(k in title for k in ("战力", "强度", "立项")):
+            return 1
+        if any(k in title for k in ("冲突", "终局", "规则")):
+            return 2
+        return 3
+
+    indexed = list(enumerate(sections))
+    kept_idx, acc = set(), 0
+    for idx, (_, blk) in sorted(indexed, key=lambda x: (priority(x[1][0]), x[0])):
+        n = nc.count_chars(blk)
+        if kept_idx and acc + n > max_chars:
+            continue
+        kept_idx.add(idx)
+        acc += n
+    picked = [blk for idx, (_, blk) in indexed if idx in kept_idx]
+    return "\n\n".join(picked) if picked else trim_head(clean, max_chars)
+
+
+def _extract_bullet_chapter_entries(text: str, target_ch: int):
+    """支持无表格的长篇列表/小标题式章纲（如 `- **第 105 章《标题》**：...`）。"""
+    near_lines, target_text = [], ""
+    pat = re.compile(r"^\s*(?:[-*+]|\d+[.)]|#{3,4})\s*[*_`]*第\s*(\d+)\s*章")
+    for raw in text.splitlines():
+        m = pat.match(raw)
+        if not m:
+            continue
+        num = int(m.group(1))
+        if abs(num - target_ch) <= 2:
+            near_lines.append(raw.strip())
+        if num == target_ch:
+            target_text = nc.clean_md_inline(raw)
+    return near_lines, target_text
+
+
 def extract_outline_slice(outline_text: str, target_ch: int):
-    """返回 (展示文本, 目标章文本摘要, 自动识别的出场人物列表)。"""
+    """返回 (展示文本, 目标章文本摘要, 自动识别的出场人物列表)。兼容表格与列表式章纲。"""
     if not outline_text:
         return "", "", []
     clean = nc.strip_comments(outline_text).strip()
@@ -109,6 +155,10 @@ def extract_outline_slice(outline_text: str, target_ch: int):
                     if 0 <= idx < len(row):
                         auto_chars.extend(split_csv(nc.clean_md_inline(row[idx])))
 
+    bullet_near, bullet_target = ([], "") if near_rows else _extract_bullet_chapter_entries(clean, target_ch)
+    if not target_row_text and bullet_target:
+        target_row_text = bullet_target
+
     if nc.count_chars(clean) <= 2500:
         sections = parse_h2_sections(clean)
         non_glossary = [blk for title, blk in sections if "词典" not in title]
@@ -120,11 +170,13 @@ def extract_outline_slice(outline_text: str, target_ch: int):
              if any(k in title for k in ("主线", "卷", "梗概", "简纲"))]
     if ch_table and near_rows:
         parts.append("## 相关章纲（目标章前后）\n\n" + format_table(ch_table["header"], near_rows))
+    elif bullet_near:
+        parts.append("## 相关章纲（目标章前后）\n\n" + "\n".join(bullet_near))
     return "\n\n".join(parts), target_row_text, list(dict.fromkeys(auto_chars))
 
 
-def extract_characters_slice(char_text: str, wanted_names, recent_body: str):
-    """短人物表完整返回；长人物表仅提取出场/相关人物卡。"""
+def extract_characters_slice(char_text: str, wanted_names, recent_body: str, target_outline: str = ""):
+    """短人物表完整返回；长人物表仅提取出场/相关人物卡（支持目标章纲自动匹配）。"""
     if not char_text:
         return "", {"total": 0, "included": 0}
     clean = nc.strip_comments(char_text).strip()
@@ -136,22 +188,34 @@ def extract_characters_slice(char_text: str, wanted_names, recent_body: str):
         active_text = "\n\n".join(blk for _, blk in sections) if sections else clean
         return active_text, {"total": len(sections), "included": len(sections)}
 
-    cards = [(re.split(r"[·•|/（(\s]", title)[0].strip(), title, blk) for title, blk in sections]
+    def card_names(title: str):
+        lead = re.split(r"[·•|]", title)[0].strip()
+        # 提取主名与引号/书名号外的真名，兼容「「铁枪」庞啸天」与「周星星」
+        no_nick = re.sub(r"[“「][^”」]+[”」]", " ", lead)
+        parts = [p.strip() for p in re.split(r"[/（(\s]+", no_nick) if len(p.strip()) >= 2]
+        return parts or ([lead] if len(lead) >= 2 else [])
+
+    cards = [(card_names(title), title, blk) for title, blk in sections]
     wanted_set = set(wanted_names)
     selected = [
-        (name, blk) for name, title, blk in cards
-        if any((w in title or (name and name in w)) for w in wanted_set)
+        (names[0] if names else title, blk) for names, title, blk in cards
+        if any((w in title or any(n in w for n in names)) for w in wanted_set)
     ]
+    if not selected and target_outline:
+        selected = [
+            (names[0] if names else title, blk) for names, title, blk in cards
+            if any(n in target_outline for n in names)
+        ]
     if not selected and recent_body:
         scored = [
-            (recent_body.count(name), name, blk)
-            for name, _, blk in cards
-            if len(name) >= 2 and recent_body.count(name) >= 2
+            (sum(recent_body.count(n) for n in names), names[0], blk)
+            for names, _, blk in cards
+            if names and sum(recent_body.count(n) for n in names) >= 2
         ]
         scored.sort(key=lambda x: -x[0])
         selected = [(name, blk) for _, name, blk in scored[:5]]
     if not selected and cards:
-        selected = [(cards[0][0], cards[0][2])]
+        selected = [(cards[0][0][0] if cards[0][0] else cards[0][1], cards[0][2])]
 
     return "\n\n".join(blk for _, blk in selected), {"total": len(cards), "included": len(selected)}
 
@@ -222,12 +286,19 @@ def extract_glossary_slice(book: Path, target_ch: int, context_probe: str, keywo
         i_term = next((i for i, h in enumerate(hdr) if "名词" in h or "事实" in h), 0)
         i_plan = next((i for i, h in enumerate(hdr) if "揭示" in h), -1)
         term = nc.clean_md_inline(row[i_term])
+        # 拆解「玄铁兵符 / 寒星匣」「周星星（十六岁）」等复合词条，提取有效子词用于命中
+        term_base = re.sub(r"[（(][^）)]*[）)]", "", term)
+        sub_terms = [
+            t.strip("“”「」《》 ")
+            for t in re.split(r"[/／、,，\s]+", term_base)
+            if len(t.strip("“”「」《》 ")) >= 2
+        ]
         plan_raw = nc.clean_md_inline(row[i_plan]) if 0 <= i_plan < len(row) else ""
         plan = nc.parse_target_chapter(plan_raw) if not re.search(r"已揭示|已兑现|弃用", plan_raw) else None
         row_joined = " ".join(nc.clean_md_inline(c) for c in row)
 
-        hit_probe = len(term) >= 2 and term in context_probe
-        hit_kw = any((k in row_joined or (len(term) >= 2 and term in k)) for k in kw_set)
+        hit_probe = any(t in context_probe for t in sub_terms)
+        hit_kw = any((k in row_joined or any(t in k for t in sub_terms)) for k in kw_set)
         near_reveal = plan is not None and (plan - target_ch <= 5)
         if hit_probe or hit_kw or near_reveal:
             chosen.append(row)
@@ -235,8 +306,11 @@ def extract_glossary_slice(book: Path, target_ch: int, context_probe: str, keywo
     return format_table(header, chosen[:25]), {"total": len(all_rows), "included": len(chosen[:25])}
 
 
+IRREVERSIBLE_STATE_RE = re.compile(r"已毁|砸碎|焚毁|坍塌|已死|伏诛|殉|换防|易主|崩断|不可逆")
+
+
 def extract_timeline_slice(tl_text: str):
-    """短时间线全带；长文件保留倒计时 + 最近 15 条时间线 + 知情人名单 + 最近 5 条世界状态。"""
+    """短时间线全带；长文件保留倒计时 + 最近 15 条时间线 + 知情人名单 + 不可逆及最近世界状态。"""
     if not tl_text:
         return ""
     clean = nc.strip_comments(tl_text).strip()
@@ -252,7 +326,9 @@ def extract_timeline_slice(tl_text: str):
             normals = [l for l in body_lines if "倒计时" not in l]
             parts.append("\n".join([head] + normals[-15:] + countdowns))
         elif "世界状态" in title:
-            parts.append("\n".join([head] + body_lines[-5:]))
+            recent = body_lines[-8:]
+            pinned = [l for l in body_lines[:-8] if IRREVERSIBLE_STATE_RE.search(l)]
+            parts.append("\n".join([head] + pinned[-10:] + recent))
         else:
             parts.append(blk)
     return "\n\n".join(parts) if parts else trim_tail(clean, 2500)
@@ -344,10 +420,17 @@ def main():
     if not book.is_dir():
         print(f"目录不存在：{book}", file=sys.stderr)
         sys.exit(2)
+    if not nc.is_book_dir(book):
+        sub_books = nc.discover_books(book)
+        if sub_books:
+            rels = "、".join(b.relative_to(book).as_posix() for b in sub_books)
+            print(f"检测到多书工作区（{rels}），请指定具体书目录", file=sys.stderr)
+            sys.exit(2)
 
     chapters = nc.find_chapters(book)
     latest_num = max((c["num"] for c in chapters), default=0)
     target_ch = args.chapter if args.chapter is not None else (latest_num + 1)
+    prior_chapters = [c for c in chapters if c["num"] < target_ch]
 
     settings_rel, settings_text = nc.read_first(book, *nc.ARCHIVE_PATHS["settings_any"])
     prog_rel, prog_text = nc.read_first(book, *nc.ARCHIVE_PATHS["progress"])
@@ -356,22 +439,22 @@ def main():
     tl_rel, tl_text = nc.read_first(book, *nc.ARCHIVE_PATHS["timeline"])
 
     ch_summaries, vol_overviews = load_all_summaries(book)
-    recent_body = nc.strip_comments(nc.read_text(chapters[-1]["path"]) or "") if chapters else ""
+    recent_body = nc.strip_comments(nc.read_text(prior_chapters[-1]["path"]) or "") if prior_chapters else ""
 
     outline_slice, target_row_text, auto_chars = extract_outline_slice(outline_text, target_ch)
     wanted_chars = list(dict.fromkeys(split_csv(args.chars) + auto_chars))
-    char_slice, char_meta = extract_characters_slice(char_text, wanted_chars, recent_body)
+    char_slice, char_meta = extract_characters_slice(char_text, wanted_chars, recent_body, target_row_text)
     fb_slice, fb_meta = extract_foreshadowing_slice(book, target_ch)
 
     all_keywords = list(dict.fromkeys(wanted_chars + split_csv(args.keywords)))
     context_probe = "\n".join([target_row_text, recent_body[:4000], prog_text])
     glossary_slice, glossary_meta = extract_glossary_slice(book, target_ch, context_probe, all_keywords)
     tl_slice = extract_timeline_slice(tl_text)
-    recent_blocks, recent_nums = pack_recent_chapters(chapters, ch_summaries, args.recent_budget)
+    recent_blocks, recent_nums = pack_recent_chapters(prior_chapters, ch_summaries, args.recent_budget)
 
     sections = []
     if settings_text:
-        sections.append(("设定与文风锚点", settings_rel, trim_head(nc.strip_comments(settings_text).strip(), 3500)))
+        sections.append(("设定与文风锚点", settings_rel, extract_settings_slice(settings_text, 3500)))
     if prog_text:
         sections.append(("当前进度", prog_rel, nc.strip_comments(prog_text).strip()))
     if outline_slice:
